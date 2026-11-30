@@ -8,7 +8,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # ubuntu-latest (26.04) ไม่มี Python 3.9 แล้ว
     steps:
       - name: Checkout code
         uses: actions/checkout@v3

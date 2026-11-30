@@ -16,7 +16,7 @@
 Preferences  preferences;
 char         tb_token[40]    = "";
 char         device_type[10] = "pre"; // "pre" หรือ "post" — ตั้งค่าผ่าน WiFiManager
-String       current_version = "1.8.0"; // ส่งข้อมูลเข้า Supabase ควบคู่กับ ThingsBoard
+String       current_version = "1.8.1"; // ส่งข้อมูลเข้า Supabase ควบคู่กับ ThingsBoard
 
 Receiver4_20 sensor_ph(&Wire, 0x44);
 Receiver4_20 sensor_do(&Wire, 0x45);
