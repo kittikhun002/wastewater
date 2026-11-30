@@ -16,7 +16,7 @@
 Preferences  preferences;
 char         tb_token[40]    = "";
 char         device_type[10] = "pre"; // "pre" หรือ "post" — ตั้งค่าผ่าน WiFiManager
-String       current_version = "1.8.2"; // ส่งข้อมูลเข้า Supabase ควบคู่กับ ThingsBoard
+String       current_version = "1.8.3"; // ส่งข้อมูลเข้า Supabase ควบคู่กับ ThingsBoard
 
 Receiver4_20 sensor_ph(&Wire, 0x44);
 Receiver4_20 sensor_do(&Wire, 0x45);
@@ -223,6 +223,9 @@ void setup() {
 
   // ไฟกระพริบแล้วเราเตอร์ยังไม่พร้อม: รอหน้าตั้งค่า 3 นาทีแล้วรีสตาร์ทลองใหม่ ไม่ค้างถาวร
   wm.setConfigPortalTimeout(180);
+  // ต่อครั้งเดียวไม่ติดบ่อย (วัดได้ราว 1 ใน 3 ของการบูต) จึงลองซ้ำก่อนเปิดหน้าตั้งค่า
+  wm.setConnectRetries(6);
+  wm.setConnectTimeout(15);
   if (!wm.autoConnect(apName.c_str())) { delay(3000); ESP.restart(); }
 
   // บันทึกค่าถ้าเปลี่ยน แล้ว restart
