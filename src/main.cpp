@@ -10,19 +10,22 @@
 #include <HTTPUpdate.h>
 #include <WiFiClientSecure.h>
 #include <time.h>
+#include "supabase_root_ca.h"
 
 // ===== Global Variables =====
 Preferences  preferences;
 char         tb_token[40]    = "";
 char         device_type[10] = "pre"; // "pre" หรือ "post" — ตั้งค่าผ่าน WiFiManager
-String       current_version = "1.7.2"; // อัปเดตเป็น 1.6.3 (เพิ่มระบบ Fail-safe)
+String       current_version = "1.8.0"; // ส่งข้อมูลเข้า Supabase ควบคู่กับ ThingsBoard
 
 Receiver4_20 sensor_ph(&Wire, 0x44);
 Receiver4_20 sensor_do(&Wire, 0x45);
 bool  ph_ready = false, do_ready = false;
+bool  ph_valid = false, do_valid = false; // อ่านค่าสำเร็จในรอบล่าสุดหรือไม่
 float phValue  = 0,     doValue  = 0;
 
 const char*  mqtt_server = "thingsboard.lesyslab.com";
+const char*  supabase_url = "https://fgxfduyzrxxtkyyvlzoy.supabase.co/functions/v1/ingest";
 const char*  ntp_server_1 = "pool.ntp.org";
 const char*  ntp_server_2 = "time.google.com";
 const time_t TELEMETRY_INTERVAL_SECONDS = 600;
@@ -63,12 +66,22 @@ void doUpdate() {
   httpUpdate.update(sc, update_url);
 }
 
+void checkAndUpdate() {
+#ifdef DISABLE_OTA
+  Serial.println("OTA disabled (test build)");
+#else
+  String ver = checkGitHubVersion();
+  // อ่านไฟล์เวอร์ชันไม่สำเร็จจะได้ค่าว่าง ต้องไม่ถือว่าเป็นเวอร์ชันใหม่
+  if (ver.length() > 0 && ver != current_version) doUpdate();
+#endif
+}
+
 // ===== MQTT Callback =====
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
   String msg = "";
   for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
   if (msg.indexOf("OTA") >= 0) {
-    if (checkGitHubVersion() != current_version) doUpdate();
+    checkAndUpdate();
   }
 }
 
@@ -113,6 +126,17 @@ void reconnect() {
 
 // ===== Read Sensors (ทั้งสองบ่ออ่านทั้ง pH และ DO) =====
 void readSensors() {
+  ph_valid = do_valid = false; // กันค่ารอบเก่าถูกส่งซ้ำเมื่ออ่านไม่สำเร็จ
+
+#ifdef SIMULATE_SENSORS
+  // บอร์ดสำรองที่ไม่มีเซนเซอร์: ค่าจำลอง ใช้เฉพาะ env test
+  phValue = 7.0f + random(-50, 51) / 100.0f;
+  doValue = 5.0f + random(-100, 101) / 100.0f;
+  ph_valid = do_valid = true;
+  Serial.printf("🧪 SIMULATED pH: %.2f DO: %.2f\n", phValue, doValue);
+  return;
+#endif
+
   // เลือกค่า calibration ตามบ่อ
   float m = (strcmp(device_type, "post") == 0) ? post_m : pre_m;
   float c = (strcmp(device_type, "post") == 0) ? post_c : pre_c;
@@ -123,6 +147,7 @@ void readSensors() {
     float raw  = constrain(sensor_ph.current(), 4.0, 20.0);
     float corr = raw + calculateError(raw, m, c);
     phValue    = ((corr - 4.0) / 16.0) * 14.0;
+    ph_valid   = true;
     Serial.printf("pH: %.2f (I=%.3f mA)\n", phValue, corr);
   } else {
     Serial.println("❌ pH read error");
@@ -134,10 +159,39 @@ void readSensors() {
     float raw  = constrain(sensor_do.current(), 4.0, 20.0);
     float corr = raw + calculateError(raw, m, c);
     doValue    = ((corr - 4.0) / 16.0) * 20.0;
+    do_valid   = true;
     Serial.printf("DO: %.2f mg/L (I=%.3f mA)\n", doValue, corr);
   } else {
     Serial.println("❌ DO read error");
   }
+}
+
+// ===== Supabase =====
+// คืน true เมื่อไม่ต้องลองส่งรอบนี้อีก (สำเร็จ หรือถูกปฏิเสธแบบที่ส่งซ้ำก็ไม่ผ่าน)
+bool sendToSupabase(time_t slot) {
+  StaticJsonDocument<256> doc;
+  doc["ts"]          = (uint64_t)slot * 1000ULL;
+  doc["device_type"] = device_type;
+  // ค่า calibration ดันค่าเกินช่วงได้เล็กน้อยที่ 20 mA ซึ่งฝั่งรับจะปฏิเสธ
+  if (ph_valid) doc["ph"] = constrain(phValue, 0.0f, 14.0f);
+  if (do_valid) doc["do"] = constrain(doValue, 0.0f, 20.0f);
+  String body;
+  serializeJson(doc, body);
+
+  WiFiClientSecure sc;
+  sc.setCACert(SUPABASE_ROOT_CA);
+  sc.setHandshakeTimeout(8); // วินาที (ค่าเริ่มต้น 120)
+  HTTPClient http;
+  http.setConnectTimeout(5000);
+  http.setTimeout(8000);
+  if (!http.begin(sc, supabase_url)) return false;
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("x-device-token", tb_token);
+  int code = http.POST(body);
+  http.end();
+
+  Serial.printf("☁️ Supabase HTTP %d\n", code);
+  return code >= 200 && code < 500 && code != 408 && code != 429;
 }
 
 // ===== Setup =====
@@ -145,7 +199,12 @@ void setup() {
   Serial.begin(115200);
   Wire.begin();
 
+#ifdef SIMULATE_SENSORS
+  // แยก namespace กันค่าจำลองหลุดไปใช้ token ของบ่อจริงที่อาจค้างอยู่ในบอร์ด
+  preferences.begin("ww-test", false);
+#else
   preferences.begin("wastewater", false);
+#endif
   String saved_token = preferences.getString("token", "");
   String saved_type  = preferences.getString("device_type", "pre");
   saved_token.toCharArray(tb_token, 40);
@@ -162,6 +221,8 @@ void setup() {
   chipId.toUpperCase();
   String apName = "Wastewater-" + chipId;
 
+  // ไฟกระพริบแล้วเราเตอร์ยังไม่พร้อม: รอหน้าตั้งค่า 3 นาทีแล้วรีสตาร์ทลองใหม่ ไม่ค้างถาวร
+  wm.setConfigPortalTimeout(180);
   if (!wm.autoConnect(apName.c_str())) { delay(3000); ESP.restart(); }
 
   // บันทึกค่าถ้าเปลี่ยน แล้ว restart
@@ -193,10 +254,11 @@ void setup() {
   Serial.println(isTimeSynchronized() ? " ✅ Synchronized" : " ⚠️ Pending (will retry in background)");
 
   client.setServer(mqtt_server, 1883);
+  client.setKeepAlive(60); // การส่ง HTTPS อาจบล็อก loop ได้หลายวินาที
   client.setCallback(mqttCallback);
 
   // เช็ก OTA ตอนเปิดเครื่อง
-  if (WiFi.status() == WL_CONNECTED && checkGitHubVersion() != current_version) doUpdate();
+  if (WiFi.status() == WL_CONNECTED) checkAndUpdate();
 }
 
 // ===== Loop =====
@@ -211,7 +273,7 @@ void loop() {
     // 🛡️ [เพิ่มใหม่] ถ้า ThingsBoard หลุดติดต่อกันเกิน 10 นาที (600,000 ms)
     if (millis() - tbOfflineStartTime > 600000) {
       Serial.println("⚠️ ThingsBoard หลุดเกิน 10 นาที! กำลังเช็กอัปเดตฉุกเฉินบน Git...");
-      if (checkGitHubVersion() != current_version) doUpdate();
+      checkAndUpdate();
       
       tbOfflineStartTime = millis(); // รีเซ็ตเวลาเพื่อไม่ให้มันเช็กรัวๆ จนโดนบล็อก
     }
@@ -240,8 +302,8 @@ void loop() {
       values["device_type"] = device_type;
 
       // ใช้ Key มาตรฐาน "ph" และ "do" ตรงๆ เลย
-      if (ph_ready) values["ph"] = phValue;
-      if (do_ready) values["do"] = doValue;
+      if (ph_valid) values["ph"] = phValue;
+      if (do_valid) values["do"] = doValue;
 
       char payload[384];
       serializeJson(doc, payload, sizeof(payload));
@@ -254,10 +316,22 @@ void loop() {
     }
   }
 
+  // ส่ง Supabase แยกจาก ThingsBoard: ทางหนึ่งล่มอีกทางยังส่งได้ ลองใหม่ทุก 60 วินาทีภายใน slot
+  static time_t lastSupabaseSlot = 0;
+  static time_t lastSupabaseTrySlot = 0;
+  static unsigned long lastSupabaseTry = 0;
+  if (lastMeasuredSlot > lastSupabaseSlot && alignedTelemetrySlot() == lastMeasuredSlot &&
+      (ph_valid || do_valid) && WiFi.status() == WL_CONNECTED && strlen(tb_token) >= 5 &&
+      (lastSupabaseTrySlot != lastMeasuredSlot || millis() - lastSupabaseTry > 60000)) {
+    lastSupabaseTrySlot = lastMeasuredSlot;
+    if (sendToSupabase(lastMeasuredSlot)) lastSupabaseSlot = lastMeasuredSlot;
+    lastSupabaseTry = millis();
+  }
+
   // เช็ก OTA ปกติทุก 24 ชม. (ทำงานอิสระ ไม่สนว่า ThingsBoard จะหลุดหรือไม่)
   static unsigned long lastOtaCheck = 0;
   if (millis() - lastOtaCheck > 86400000) {
     lastOtaCheck = millis();
-    if (checkGitHubVersion() != current_version) doUpdate();
+    checkAndUpdate();
   }
 }

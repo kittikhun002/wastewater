@@ -1,0 +1,5 @@
+project_id = "wastewater"
+
+# บอร์ดยืนยันตัวตนด้วย x-device-token (ตรวจใน index.ts) ไม่ได้ใช้ JWT
+[functions.ingest]
+verify_jwt = false
