@@ -10,13 +10,15 @@
 #include <HTTPUpdate.h>
 #include <WiFiClientSecure.h>
 #include <time.h>
+#include <esp_task_wdt.h>
+#include <esp_idf_version.h>
 #include "supabase_root_ca.h"
 
 // ===== Global Variables =====
 Preferences  preferences;
 char         tb_token[40]    = "";
 char         device_type[10] = "pre"; // "pre" หรือ "post" — ตั้งค่าผ่าน WiFiManager
-String       current_version = "1.8.3"; // ส่งข้อมูลเข้า Supabase ควบคู่กับ ThingsBoard
+String       current_version = "1.8.4"; // ส่งข้อมูลเข้า Supabase ควบคู่กับ ThingsBoard
 
 Receiver4_20 sensor_ph(&Wire, 0x44);
 Receiver4_20 sensor_do(&Wire, 0x45);
@@ -30,6 +32,12 @@ const char*  ntp_server_1 = "pool.ntp.org";
 const char*  ntp_server_2 = "time.google.com";
 const time_t TELEMETRY_INTERVAL_SECONDS = 600;
 const time_t MIN_VALID_EPOCH = 1700000000; // 2023-11-14; rejects unsynchronized RTC values
+const uint32_t      WDT_TIMEOUT_SECONDS  = 90;          // รีบูตอัตโนมัติถ้า loop ค้างเกิน 90 วินาที
+const unsigned long OFFLINE_RESTART_MS   = 1200000UL;   // 20 นาที: WiFi/ThingsBoard หลุดต่อเนื่องให้รีสตาร์ท
+const unsigned long SCHEDULED_RESTART_MS = 604800000UL; // 7 วัน: รีสตาร์ทล้าง RAM หลังส่งข้อมูลเสร็จ
+const size_t        MIN_CONTIGUOUS_HEAP  = 45000;       // ขั้นต่ำที่พอเปิด TLS ได้อย่างปลอดภัย
+bool                ota_requested        = false;       // แยกการเช็ก OTA ออกจาก mqttCallback
+bool                wdt_enabled          = false;       // สถานะการเปิดใช้ Hardware Watchdog
 WiFiClient   espClient;
 PubSubClient client(espClient);
 
@@ -51,8 +59,14 @@ float calculateError(float current, float m, float c) {
 
 // ===== OTA =====
 String checkGitHubVersion() {
-  WiFiClientSecure sc; sc.setInsecure();
-  HTTPClient http; http.begin(sc, version_url);
+  if (WiFi.status() != WL_CONNECTED) return "";
+  WiFiClientSecure sc;
+  sc.setInsecure();
+  sc.setHandshakeTimeout(8); // กันค้างเกิน MQTT keepAlive (ค่าเริ่มต้น 120 วินาที)
+  HTTPClient http;
+  http.setConnectTimeout(5000);
+  http.setTimeout(8000);
+  if (!http.begin(sc, version_url)) return "";
   String ver = "";
   if (http.GET() == HTTP_CODE_OK) { ver = http.getString(); ver.trim(); }
   http.end();
@@ -60,10 +74,16 @@ String checkGitHubVersion() {
 }
 
 void doUpdate() {
-  WiFiClientSecure sc; sc.setInsecure();
+  WiFiClientSecure sc;
+  sc.setInsecure();
+  sc.setHandshakeTimeout(15);
   httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   Serial.println("🚀 Starting OTA Update...");
+  // ถอด Watchdog ชั่วคราวระหว่างดาวน์โหลด/แฟลชเฟิร์มแวร์ ป้องกันรีบูตกลางคันถ้าเน็ตช้า
+  if (wdt_enabled) esp_task_wdt_delete(NULL);
   httpUpdate.update(sc, update_url);
+  // ถ้า OTA ไม่สำเร็จและกลับมาทำงานต่อ ให้เปิด Watchdog กลับคืน
+  if (wdt_enabled) esp_task_wdt_add(NULL);
 }
 
 void checkAndUpdate() {
@@ -81,7 +101,8 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   String msg = "";
   for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
   if (msg.indexOf("OTA") >= 0) {
-    checkAndUpdate();
+    // ตั้ง flag ไปรันใน loop() แทน ไม่เปิด TLS ซ้อนใน MQTT callback
+    ota_requested = true;
   }
 }
 
@@ -150,6 +171,7 @@ void readSensors() {
     ph_valid   = true;
     Serial.printf("pH: %.2f (I=%.3f mA)\n", phValue, corr);
   } else {
+    ph_ready = false; // รีเซ็ตให้เรียก begin() ใหม่รอบหน้ากรณีเซนเซอร์ไฟตก
     Serial.println("❌ pH read error");
   }
 
@@ -162,6 +184,7 @@ void readSensors() {
     do_valid   = true;
     Serial.printf("DO: %.2f mg/L (I=%.3f mA)\n", doValue, corr);
   } else {
+    do_ready = false; // รีเซ็ตให้เรียก begin() ใหม่รอบหน้ากรณีเซนเซอร์ไฟตก
     Serial.println("❌ DO read error");
   }
 }
@@ -228,6 +251,10 @@ void setup() {
   wm.setConnectTimeout(15);
   if (!wm.autoConnect(apName.c_str())) { delay(3000); ESP.restart(); }
 
+  // ปิด Modem Sleep ลดปัญหาเราเตอร์เตะเมื่อเปิดใช้งานต่อเนื่องระยะยาว
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+
   // บันทึกค่าถ้าเปลี่ยน แล้ว restart
   String new_token = String(custom_token.getValue());
   String new_type  = String(custom_type.getValue()); new_type.trim(); new_type.toLowerCase();
@@ -262,33 +289,92 @@ void setup() {
 
   // เช็ก OTA ตอนเปิดเครื่อง
   if (WiFi.status() == WL_CONNECTED) checkAndUpdate();
+
+  // เปิด Hardware Watchdog หลังผ่าน WiFiManager/NTP/OTA ตอนบูตแล้ว
+#if ESP_IDF_VERSION_MAJOR >= 5
+  esp_task_wdt_config_t wdt_config = {
+    .timeout_ms = WDT_TIMEOUT_SECONDS * 1000,
+    .idle_core_mask = 0,
+    .trigger_panic = true
+  };
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+  if (esp_task_wdt_reconfigure(&wdt_config) == ESP_ERR_INVALID_STATE) {
+    esp_task_wdt_init(&wdt_config);
+  }
+#else
+  esp_task_wdt_init(&wdt_config);
+#endif
+  esp_task_wdt_add(NULL);
+#else
+  esp_task_wdt_init(WDT_TIMEOUT_SECONDS, true);
+  esp_task_wdt_add(NULL);
+#endif
+  wdt_enabled = true;
 }
 
 // ===== Loop =====
 void loop() {
+  esp_task_wdt_reset();
+
+  // รันคำสั่ง OTA ที่ได้รับจาก RPC นอก mqttCallback
+  if (ota_requested) {
+    ota_requested = false;
+    checkAndUpdate();
+  }
+
+  // กู้คืน WiFi เมื่อหลุดต่อเนื่องเกิน 30 วินาที (ให้ auto-reconnect ภายในลองก่อน)
+  static unsigned long lastWifiReconnect = millis();
+  if (WiFi.status() == WL_CONNECTED) {
+    lastWifiReconnect = millis();
+  } else if (millis() - lastWifiReconnect > 30000) {
+    lastWifiReconnect = millis();
+    Serial.println("📶 WiFi disconnected; reconnecting...");
+    WiFi.disconnect();
+    WiFi.reconnect();
+  }
+
   // 🛡️ ตัวแปรเก็บเวลาตอนที่เน็ต/ThingsBoard หลุด
   static unsigned long tbOfflineStartTime = millis();
+  static bool otaCheckedWhileOffline = false;
 
   // จัดการการเชื่อมต่อ MQTT
   if (!client.connected()) {
     reconnect();
-    
-    // 🛡️ [เพิ่มใหม่] ถ้า ThingsBoard หลุดติดต่อกันเกิน 10 นาที (600,000 ms)
-    if (millis() - tbOfflineStartTime > 600000) {
-      Serial.println("⚠️ ThingsBoard หลุดเกิน 10 นาที! กำลังเช็กอัปเดตฉุกเฉินบน Git...");
-      checkAndUpdate();
-      
-      tbOfflineStartTime = millis(); // รีเซ็ตเวลาเพื่อไม่ให้มันเช็กรัวๆ จนโดนบล็อก
+  }
+  if (!client.connected()) {
+    unsigned long offlineDuration = millis() - tbOfflineStartTime;
+    // 🛡️ ถ้า ThingsBoard หลุดติดต่อกันเกิน 10 นาที ให้เช็กอัปเดตฉุกเฉินบน Git 1 ครั้ง
+    if (!otaCheckedWhileOffline && offlineDuration > 600000) {
+      otaCheckedWhileOffline = true;
+      if (WiFi.status() == WL_CONNECTED) {
+        Serial.println("⚠️ ThingsBoard หลุดเกิน 10 นาที! กำลังเช็กอัปเดตฉุกเฉินบน Git...");
+        checkAndUpdate();
+      }
+    }
+    // 🛡️ ถ้าหลุดต่อเนื่องเกิน 20 นาที (รวมกรณี WiFi/TCP/DNS ค้าง) ให้รีสตาร์ทกู้คืนระบบ
+    if (offlineDuration > OFFLINE_RESTART_MS) {
+      Serial.println("🔄 ออฟไลน์ต่อเนื่องเกิน 20 นาที! กำลังรีสตาร์ทบอร์ด...");
+      delay(500);
+      ESP.restart();
     }
   } else {
     client.loop();
     tbOfflineStartTime = millis(); // ถ้ายืนยันว่ายังเชื่อมต่ออยู่ ให้รีเซ็ตเวลาทิ้งไปเรื่อยๆ
+    otaCheckedWhileOffline = false;
+  }
+
+  // หลังไฟดับถ้า WiFi มาแล้วแต่ NTP ยังไม่ซิงค์ ให้เร่งขอเวลาใหม่ทุก 60 วินาที
+  static unsigned long lastNtpRetry = 0;
+  if (!isTimeSynchronized() && WiFi.status() == WL_CONNECTED && millis() - lastNtpRetry > 60000) {
+    lastNtpRetry = millis();
+    configTime(0, 0, ntp_server_1, ntp_server_2);
   }
 
   // Measure once per UTC-aligned 10-minute slot. Both boards therefore use
   // exactly the same client-supplied ThingsBoard timestamp for each period.
   static time_t lastMeasuredSlot = 0;
   static time_t lastSentSlot = 0;
+  static unsigned long lastPublishTry = 0;
   if (isTimeSynchronized()) {
     time_t slot = alignedTelemetrySlot();
 
@@ -297,7 +383,9 @@ void loop() {
       readSensors();
     }
 
-    if (slot > lastSentSlot && slot == lastMeasuredSlot && client.connected()) {
+    if (slot > lastSentSlot && slot == lastMeasuredSlot && client.connected() &&
+        millis() - lastPublishTry >= 5000) {
+      lastPublishTry = millis();
       StaticJsonDocument<384> doc;
       doc["ts"] = (uint64_t)slot * 1000ULL;
       JsonObject values = doc.createNestedObject("values");
@@ -337,4 +425,21 @@ void loop() {
     lastOtaCheck = millis();
     checkAndUpdate();
   }
+
+  // รีสตาร์ทล้าง RAM ทุก 7 วัน (หลังส่งทั้ง TB + Supabase เสร็จ) หรือเมื่อ Heap แตกเหลือน้อยเกินไป (ไม่ต้องรอ Supabase เพราะ TLS อาจล้มเหลวจาก Heap ไม่พอ)
+  bool tbSentCurrentSlot = lastMeasuredSlot > 0 && lastSentSlot == lastMeasuredSlot;
+  bool supabaseDoneOrSkipped = lastSupabaseSlot == lastMeasuredSlot || !(ph_valid || do_valid) ||
+                               millis() >= SCHEDULED_RESTART_MS + 600000UL;
+  bool scheduledDue = tbSentCurrentSlot && supabaseDoneOrSkipped && millis() >= SCHEDULED_RESTART_MS;
+  bool lowHeapDue   = tbSentCurrentSlot && millis() > 300000UL && ESP.getMaxAllocHeap() < MIN_CONTIGUOUS_HEAP;
+  if (scheduledDue || lowHeapDue) {
+    Serial.printf("🧹 %s restart (uptime=%lu s, maxAlloc=%u)\n",
+                  lowHeapDue ? "Low-heap" : "Scheduled",
+                  millis() / 1000UL, (unsigned)ESP.getMaxAllocHeap());
+    client.disconnect();
+    delay(500);
+    ESP.restart();
+  }
+
+  delay(10);
 }
