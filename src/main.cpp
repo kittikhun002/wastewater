@@ -19,7 +19,7 @@
 Preferences  preferences;
 char         tb_token[40]    = "";
 char         device_type[10] = "pre"; // "pre" หรือ "post" — ตั้งค่าผ่าน WiFiManager
-String       current_version = "1.8.6"; // ส่งข้อมูลเข้า Supabase ควบคู่กับ ThingsBoard
+String       current_version = "1.8.7"; // ส่ง firmware version เข้า Supabase ด้วย
 
 Receiver4_20 sensor_ph(&Wire, 0x44);
 Receiver4_20 sensor_do(&Wire, 0x45);
@@ -272,6 +272,8 @@ bool sendToSupabase(time_t slot) {
   StaticJsonDocument<256> doc;
   doc["ts"]          = (uint64_t)slot * 1000ULL;
   doc["device_type"] = device_type;
+  // Edge Function ต้องรับฟิลด์นี้ก่อนปล่อย OTA: ถ้าตอบ 400 จะไม่ส่งซ้ำและข้อมูลรอบนั้นหาย
+  doc["version"]     = current_version;
   if (ph_valid) doc["ph"] = phValue;
   if (do_valid) doc["do"] = doValue;
   String body;
