@@ -10,7 +10,7 @@
 
 void relayBegin();          // เรียกเป็นอย่างแรกใน setup()
 void relayStartTask();      // รับคำสั่ง cut / run / status ทาง Serial และเฝ้าดู timer (ใช้ได้แม้ WiFi ยังไม่ต่อ)
-void relaySetCut(bool cut);
+void relaySetCut(bool cut);  // จำสถานะลง NVS และไม่วัดค่าระหว่างตัดไฟ
 bool relayIsCut();
 int  timerLevel();          // สถานะกลับลอจิกหลัง debounce: ปิด = 1, เปิด = 0
 int  magneticLevel();       // เหมือน timerLevel(): ปิด = 1, เปิด = 0

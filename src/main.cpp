@@ -20,7 +20,7 @@
 Preferences  preferences;
 char         tb_token[40]    = "";
 char         device_type[10] = "pre"; // "pre" หรือ "post" — ตั้งค่าผ่าน WiFiManager
-String       current_version = "1.9.0"; // ส่ง firmware version เข้า Supabase ด้วย
+String       current_version = "1.9.1"; // ส่ง firmware version เข้า Supabase ด้วย
 
 Receiver4_20 sensor_ph(&Wire, 0x44);
 Receiver4_20 sensor_do(&Wire, 0x45);
@@ -69,6 +69,7 @@ const unsigned long SCHEDULED_RESTART_MS = 604800000UL; // 7 วัน: รี�
 const size_t        MIN_CONTIGUOUS_HEAP  = 45000;       // ขั้นต่ำที่พอเปิด TLS ได้อย่างปลอดภัย
 const uint32_t      OTA_RUNNING_MAGIC    = 0x07A0B007;
 RTC_NOINIT_ATTR uint32_t ota_marker;                    // ค่าคงอยู่ข้ามการรีบูตของ Watchdog: ใช้จับว่ารอบก่อนค้างคา OTA
+bool                relay_state_sent     = false;       // ส่งสถานะ relay ให้ ThingsBoard แล้วหรือยัง
 bool                ota_requested        = false;       // แยกการเช็ก OTA ออกจาก mqttCallback
 unsigned long       lastDeliveryMs       = 0;           // ส่งสำเร็จล่าสุด (ทางใดก็ได้)
 unsigned long       lastSupabaseOkMs     = 0;           // Supabase ตอบ 2xx ล่าสุด (0 = ยังไม่เคย)
@@ -176,9 +177,21 @@ void checkAndUpdate(bool allowRepeat = false) {
 }
 
 // ===== MQTT Callback =====
+bool isPreStation();
+
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  // คัดลอก topic/payload ก่อน เพราะ publish() ใช้บัฟเฟอร์เดียวกันและจะเขียนทับ
+  String replyTopic = topic;
   String msg = "";
   for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
+
+  // ตัด/จ่ายไฟปั๊ม: ใช้ได้เฉพาะบ่อ pre ที่มี relay
+  String reply;
+  if (relayHandleRpc(msg, isPreStation(), reply)) {
+    replyTopic.replace("/request/", "/response/");
+    client.publish(replyTopic.c_str(), reply.c_str());
+    return;
+  }
   if (msg.indexOf("OTA") >= 0) {
     // ตั้ง flag ไปรันใน loop() แทน ไม่เปิด TLS ซ้อนใน MQTT callback
     ota_requested = true;
@@ -219,6 +232,7 @@ void reconnect() {
     client.subscribe("v1/devices/me/rpc/request/+");
     String attr = "{\"firmware_version\":\"" + current_version + "\",\"device_type\":\"" + String(device_type) + "\"}";
     client.publish("v1/devices/me/attributes", attr.c_str());
+    relay_state_sent = false; // สถานะ relay อาจเปลี่ยนตอนออฟไลน์
   } else {
     Serial.println(" ❌ failed rc=" + String(client.state()));
   }
@@ -447,6 +461,9 @@ void setup() {
     new_type.toCharArray(device_type, sizeof(device_type));
   }
 
+  // บอร์ดที่ย้ายจาก pre ไปเป็น post: ล้างคำสั่งตัดไฟเก่า เพราะบ่อ post สั่งคืนจาก ThingsBoard ไม่ได้
+  if (!isPreStation() && relayIsCut()) relaySetCut(false);
+
   // สร้าง URL OTA ตาม device_type
   version_url = "https://raw.githubusercontent.com/kittikhun002/wastewater/main/" + String(device_type) + "_version.txt";
   update_url  = "https://github.com/kittikhun002/wastewater/releases/latest/download/" + String(device_type) + "_firmware.bin";
@@ -583,6 +600,19 @@ void loop() {
           }
         }
       }
+    }
+  }
+
+  // ===== สถานะ relay (pre) =====
+  // ส่งเมื่อเปลี่ยนหรือต่อใหม่ รวมถึงตอนสั่งทาง Serial: attribute = ค่าปัจจุบัน, telemetry = ประวัติ
+  static bool relayCutSent = false;
+  if (isPreStation() && client.connected() && (!relay_state_sent || relayCutSent != relayIsCut())) {
+    bool cut = relayIsCut();
+    const char* state = cut ? "{\"relay_cut\":true}" : "{\"relay_cut\":false}";
+    if (client.publish("v1/devices/me/attributes", state) &&
+        client.publish("v1/devices/me/telemetry", state)) {
+      relayCutSent = cut;
+      relay_state_sent = true;
     }
   }
 

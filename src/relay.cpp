@@ -1,5 +1,6 @@
 #include "relay.h"
 #include <ArduinoJson.h>
+#include <Preferences.h>
 
 static const uint8_t RELAY_PIN = 26;
 static const uint8_t INPUT_PIN = 25;
@@ -47,11 +48,28 @@ static int readTimerState() {
   return digitalRead(TIMER_PIN) == LOW ? 1 : 0;
 }
 
+// จำคำสั่งล่าสุดข้ามการรีสตาร์ท: ปั๊มที่ถูกสั่งตัดไฟไว้ต้องไม่กลับมาเดินเองหลังบอร์ดรีบูต
+static bool loadCut() {
+  Preferences p;
+  if (!p.begin("relay", true)) return false; // ยังไม่เคยสั่ง
+  bool cut = p.getBool("cut", false);
+  p.end();
+  return cut;
+}
+
+static void saveCut(bool cut) {
+  Preferences p;
+  if (!p.begin("relay", false) || p.putBool("cut", cut) == 0)
+    Serial.println("❌ Relay: บันทึกสถานะไม่ได้ หลังรีสตาร์ทอาจไม่ตรงกับที่สั่ง");
+  p.end();
+}
+
 void relayBegin() {
+  relayCut = loadCut();
   // ตั้งระดับก่อนเปลี่ยนเป็น output กัน relay กระตุกตอนบูต
-  digitalWrite(RELAY_PIN, LOW);
+  digitalWrite(RELAY_PIN, relayCut ? HIGH : LOW);
   pinMode(RELAY_PIN, OUTPUT);
-  digitalWrite(RELAY_PIN, LOW);
+  digitalWrite(RELAY_PIN, relayCut ? HIGH : LOW);
 
   pinMode(INPUT_PIN, INPUT_PULLUP);
   pinMode(TIMER_PIN, INPUT_PULLUP);
@@ -60,12 +78,15 @@ void relayBegin() {
   timerState = readTimerState();
   magneticState = digitalRead(INPUT_PIN) == LOW ? 1 : 0;
   // บูตกลางช่วงที่ปั๊มหยุด (เช่น ไฟดับแล้วกลับมา): นับเวลารอจากตอนบูต
-  if (magneticState == 0 && timerState == 0) openWindow();
+  if (!relayCut && magneticState == 0 && timerState == 0) openWindow();
 }
 
 void relaySetCut(bool cut) {
+  bool changed = cut != relayCut;
+  relayCut = cut; // ตั้งก่อนตัดไฟ เพื่อไม่ให้ magnetic ที่ปล่อยเพราะไฟดับเปิดช่วงวัด
   digitalWrite(RELAY_PIN, cut ? HIGH : LOW);
-  relayCut = cut;
+  if (cut) closeWindow(); // จ่ายไฟคืนแล้วรอรอบปั๊มถัดไปจึงวัด
+  if (changed) saveCut(cut);
   Serial.println(cut ? "🔴 Relay: CUT (ตัดไฟระบบ)" : "🟢 Relay: RUN (ระบบเดินปกติ)");
 }
 
@@ -95,7 +116,7 @@ static void pollMagnetic() {
   } else if (raw != magneticState && millis() - changedAt >= TIMER_DEBOUNCE_MS) {
     magneticState = raw;
     printMagnetic();
-    if (raw == 0) {
+    if (raw == 0 && !relayCut) {
       openWindow();
       Serial.println("▶️ เปิดช่วงวัด (magnetic = 0)");
     }
@@ -179,7 +200,7 @@ static void relayTask(void*) {
 }
 
 void relayStartTask() {
-  xTaskCreate(relayTask, "relayTask", 4096, nullptr, 1, nullptr);
+  xTaskCreate(relayTask, "relayTask", 6144, nullptr, 1, nullptr);
 }
 
 bool relayHandleRpc(const String& msg, bool allowed, String& reply) {
