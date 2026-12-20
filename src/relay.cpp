@@ -44,6 +44,80 @@ bool pumpWindow(uint32_t& seq, unsigned long& openedMs) {
   return open;
 }
 
+// ===== บันทึกการเปลี่ยนสถานะ =====
+static const size_t EVENT_CAP = 200;
+static const uint32_t EVENT_SETTLE_MS = 200; // timer กับ magnetic เปลี่ยนห่างกันราว 20 ms ให้รวมเป็นรายการเดียว
+static portMUX_TYPE eventMux = portMUX_INITIALIZER_UNLOCKED;
+static PumpEvent events[EVENT_CAP];
+static size_t eventHead = 0, eventCount = 0; // head = รายการเก่าสุด
+static uint32_t eventSeq = 0;
+
+static void pushEvent(uint32_t ms, uint8_t timer, uint8_t magnetic, bool cut) {
+  portENTER_CRITICAL(&eventMux);
+  if (eventCount == EVENT_CAP) {
+    eventHead = (eventHead + 1) % EVENT_CAP;
+    eventCount--;
+  }
+  PumpEvent& e = events[(eventHead + eventCount) % EVENT_CAP];
+  e.seq = ++eventSeq;
+  e.ms = ms;
+  e.epochMs = 0;
+  e.timer = timer;
+  e.magnetic = magnetic;
+  e.cut = cut;
+  eventCount++;
+  portEXIT_CRITICAL(&eventMux);
+}
+
+size_t pumpEventsPeek(PumpEvent* out, size_t max, int64_t nowEpochMs) {
+  portENTER_CRITICAL(&eventMux);
+  uint32_t nowMs = millis();
+  size_t n = eventCount < max ? eventCount : max;
+  for (size_t i = 0; i < n; i++) {
+    PumpEvent& e = events[(eventHead + i) % EVENT_CAP];
+    if (e.epochMs == 0) e.epochMs = nowEpochMs - (int64_t)(uint32_t)(nowMs - e.ms);
+    out[i] = e;
+  }
+  portEXIT_CRITICAL(&eventMux);
+  return n;
+}
+
+void pumpEventsDrop(uint32_t upToSeq) {
+  portENTER_CRITICAL(&eventMux);
+  while (eventCount > 0 && events[eventHead].seq <= upToSeq) {
+    eventHead = (eventHead + 1) % EVENT_CAP;
+    eventCount--;
+  }
+  portEXIT_CRITICAL(&eventMux);
+}
+
+size_t pumpEventsCount() {
+  portENTER_CRITICAL(&eventMux);
+  size_t n = eventCount;
+  portEXIT_CRITICAL(&eventMux);
+  return n;
+}
+
+// เทียบกับสถานะที่บันทึกล่าสุด ครอบคลุมการสั่ง relay จากทุกทาง (ThingsBoard, Serial)
+static void pollEvents() {
+  static int lastState = -1; // -1 = ยังไม่เคยบันทึก
+  static bool changing = false;
+  static uint32_t changedAt = 0;
+  uint8_t t = timerState, m = magneticState;
+  bool cut = relayCut;
+  int state = t | (m << 1) | (cut ? 4 : 0);
+  if (state == lastState) {
+    changing = false;
+  } else if (!changing) {
+    changing = true;
+    changedAt = millis();
+  } else if (millis() - changedAt >= EVENT_SETTLE_MS) {
+    pushEvent(changedAt, t, m, cut);
+    lastState = state;
+    changing = false;
+  }
+}
+
 static int readTimerState() {
   return digitalRead(TIMER_PIN) == LOW ? 1 : 0;
 }
@@ -170,6 +244,7 @@ static void relayTask(void*) {
     pollTimer();
     pollMagnetic();
     pollBootButton();
+    pollEvents();
     while (Serial.available()) {
       char ch = Serial.read();
       if (ch != '\n' && ch != '\r') {

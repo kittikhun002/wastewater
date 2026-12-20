@@ -21,6 +21,21 @@ int  magneticLevel();       // เหมือน timerLevel(): ปิด = 1, �
 // คืน true ถ้าช่วงเปิดอยู่ โดย seq เพิ่มทุกครั้งที่เปิดช่วงใหม่ และ openedMs คือ millis() ตอนเปิด
 bool pumpWindow(uint32_t& seq, unsigned long& openedMs);
 
+// บันทึกการเปลี่ยนสถานะ timer / magnetic / relay ไว้รอส่ง Supabase (ตาราง pump_events)
+// เก็บใน RAM ถ้าเต็มจะทิ้งรายการเก่าสุด รายการแรกหลังบูตคือสถานะตอนบูต
+struct PumpEvent {
+  uint32_t seq;      // เพิ่มทีละ 1 ใช้บอกว่าส่งถึงรายการไหนแล้ว
+  uint32_t ms;       // millis() ตอนเปลี่ยน
+  int64_t  epochMs;  // 0 = ยังไม่รู้เวลาจริง (NTP ยังไม่ซิงค์)
+  uint8_t  timer, magnetic;
+  bool     cut;
+};
+// คัดลอกรายการเก่าสุดไม่เกิน max โดยไม่ลบ เรียกเมื่อ NTP ซิงค์แล้วเท่านั้น
+// เวลาจริงถูกคำนวณครั้งเดียวแล้วจำไว้ การส่งซ้ำจึงได้เวลาเดิมและไม่เกิดแถวซ้ำ
+size_t pumpEventsPeek(PumpEvent* out, size_t max, int64_t nowEpochMs);
+void   pumpEventsDrop(uint32_t upToSeq); // ลบรายการที่ส่งแล้ว
+size_t pumpEventsCount();
+
 // ล้าง WiFi ที่จำไว้: กดปุ่ม BOOT (IO0) ค้าง 3 วินาทีหลังบอร์ดบูตแล้ว หรือพิมพ์ wifireset ทาง Serial
 // บอร์ดจะรีสตาร์ทแล้ว setup() เรียก consumeWifiResetRequest() เพื่อเปิดหน้าตั้งค่าทันที
 // (token และ device_type ยังอยู่ แก้ได้ในหน้าตั้งค่าเดียวกัน)

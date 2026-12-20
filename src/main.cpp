@@ -10,6 +10,7 @@
 #include <HTTPUpdate.h>
 #include <WiFiClientSecure.h>
 #include <time.h>
+#include <sys/time.h>
 #include <esp_task_wdt.h>
 #include <esp_idf_version.h>
 #include <esp_ota_ops.h>
@@ -20,7 +21,7 @@
 Preferences  preferences;
 char         tb_token[40]    = "";
 char         device_type[10] = "pre"; // "pre" หรือ "post" — ตั้งค่าผ่าน WiFiManager
-String       current_version = "1.9.1"; // ส่ง firmware version เข้า Supabase ด้วย
+String       current_version = "1.9.2"; // ส่ง firmware version เข้า Supabase ด้วย
 
 Receiver4_20 sensor_ph(&Wire, 0x44);
 Receiver4_20 sensor_do(&Wire, 0x45);
@@ -39,6 +40,7 @@ uint32_t readingSeq  = 0;
 
 const char*  mqtt_server = "thingsboard.lesyslab.com";
 const char*  supabase_url = "https://fgxfduyzrxxtkyyvlzoy.supabase.co/functions/v1/ingest";
+const char*  supabase_pump_url = "https://fgxfduyzrxxtkyyvlzoy.supabase.co/functions/v1/ingest-pump";
 const char*  ntp_server_1 = "pool.ntp.org";
 const char*  ntp_server_2 = "time.google.com";
 const time_t TELEMETRY_INTERVAL_SECONDS = 600;
@@ -363,6 +365,51 @@ bool sendToSupabase(time_t slot) {
   return code >= 200 && code < 500 && code != 408 && code != 429;
 }
 
+// ส่งสถานะปั๊มชุดเก่าสุดที่ค้างอยู่ คืนจำนวน ms ที่ต้องรอก่อนส่งครั้งถัดไป
+unsigned long sendPumpEvents() {
+  const size_t BATCH = 20;
+  PumpEvent batch[BATCH];
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  size_t n = pumpEventsPeek(batch, BATCH, (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000);
+  if (n == 0) return 60000;
+
+  DynamicJsonDocument doc(3072);
+  doc["device_type"] = device_type;
+  JsonArray arr = doc.createNestedArray("events");
+  for (size_t i = 0; i < n; i++) {
+    JsonObject e = arr.createNestedObject();
+    e["ts"]        = batch[i].epochMs;
+    e["timer"]     = batch[i].timer;
+    e["magnetic"]  = batch[i].magnetic;
+    e["relay_cut"] = batch[i].cut;
+  }
+  if (doc.overflowed()) { Serial.println("❌ Pump events: JSON overflow"); return 300000; }
+  String body;
+  serializeJson(doc, body);
+
+  WiFiClientSecure sc;
+  sc.setCACert(SUPABASE_ROOT_CA);
+  sc.setHandshakeTimeout(8);
+  HTTPClient http;
+  http.setConnectTimeout(5000);
+  http.setTimeout(8000);
+  if (!http.begin(sc, supabase_pump_url)) return 60000;
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("x-device-token", tb_token);
+  int code = http.POST(body);
+  http.end();
+  Serial.printf("☁️ Pump events x%u HTTP %d\n", (unsigned)n, code);
+
+  // 400 = ทุกรายการในชุดนี้ใช้ไม่ได้ ส่งซ้ำก็ไม่ผ่าน ทิ้งเพื่อไม่ให้ขวางรายการถัดไป
+  if ((code >= 200 && code < 300) || code == 400) {
+    pumpEventsDrop(batch[n - 1].seq);
+    return pumpEventsCount() >= BATCH ? 5000 : 60000;
+  }
+  // 4xx อื่น เช่น 404 (ยังไม่ deploy) หรือ 401: เก็บรายการไว้ แต่ลองห่างขึ้น
+  return code >= 400 && code < 500 ? 300000 : 60000;
+}
+
 // ===== ค่าจากหน้าตั้งค่า =====
 String cleanToken(const char* value) {
   String v = value;
@@ -671,6 +718,17 @@ void loop() {
       lastSupabaseTry = millis();
       esp_task_wdt_reset();
     }
+  }
+
+  // สถานะปั๊มของบ่อ pre: รวมส่งทุก 1 นาที ให้ค่า pH/DO ที่ค้างอยู่ไปก่อน
+  static unsigned long lastPumpSend = 0;
+  static unsigned long pumpSendWait = 60000;
+  if (isPreStation() && isTimeSynchronized() && WiFi.status() == WL_CONNECTED && strlen(tb_token) >= 5 &&
+      millis() - lastPumpSend >= pumpSendWait && pumpEventsCount() > 0) {
+    esp_task_wdt_reset();
+    pumpSendWait = sendPumpEvents();
+    lastPumpSend = millis();
+    esp_task_wdt_reset();
   }
 
   // ไม่มีข้อมูลออกเลยแม้การเชื่อมต่อจะดูปกติ ให้รีสตาร์ทกู้คืน
