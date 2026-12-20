@@ -21,7 +21,7 @@
 Preferences  preferences;
 char         tb_token[40]    = "";
 char         device_type[10] = "pre"; // "pre" หรือ "post" — ตั้งค่าผ่าน WiFiManager
-String       current_version = "1.9.3"; // ส่ง firmware version เข้า Supabase ด้วย
+String       current_version = "1.9.4"; // ส่ง firmware version เข้า Supabase ด้วย
 
 Receiver4_20 sensor_ph(&Wire, 0x44);
 Receiver4_20 sensor_do(&Wire, 0x45);
@@ -44,9 +44,9 @@ const char*  supabase_pump_url = "https://fgxfduyzrxxtkyyvlzoy.supabase.co/funct
 const char*  ntp_server_1 = "pool.ntp.org";
 const char*  ntp_server_2 = "time.google.com";
 const time_t TELEMETRY_INTERVAL_SECONDS = 600;
-// บ่อ pre เก็บค่าช่องละ 30 นาที (timer 28 นาที) ต้องหารด้วย 600 ลงตัว ไม่งั้น Edge Function ไม่รับ
+// บ่อ pre เก็บค่าช่องละ 30 นาที (ทั้งรอบปั๊มต้องไม่เกิน 30 นาที) ต้องหารด้วย 600 ลงตัว ไม่งั้น Edge Function ไม่รับ
 const time_t PRE_INTERVAL_SECONDS = 1800;
-// บ่อ pre: วัดรอบปั๊มละครั้ง หลัง magnetic = 0 และ timer = 1 ต่อเนื่องครบ PRE_SETTLE_MS
+// บ่อ pre: วัดรอบปั๊มละครั้ง หลัง magnetic = 0 ไปแล้ว PRE_SETTLE_MS ถ้า timer ยังไม่เป็น 1
 // env test กำหนดค่าเองผ่าน build_flags เพื่อทดสอบกับรอบปั๊มสั้นๆ ได้
 #ifndef PRE_SETTLE_MS_CFG
 #define PRE_SETTLE_MS_CFG 300000UL // 5 นาที: รอน้ำและหัววัดนิ่ง

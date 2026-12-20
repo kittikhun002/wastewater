@@ -15,8 +15,9 @@ bool relayIsCut();
 int  timerLevel();          // สถานะกลับลอจิกหลัง debounce: ปิด = 1, เปิด = 0
 int  magneticLevel();       // เหมือน timerLevel(): ปิด = 1, เปิด = 0
 
-// ช่วงวัดของบ่อ pre (ปั๊มหยุดและ timer กำลังนับ): เปิดเมื่อ magnetic = 0 และ timer = 1 พร้อมกัน ปิดเมื่อตัวใดตัวหนึ่งเปลี่ยน
-// ลำดับจริงที่หน้างาน: timer 1 (ช่วงวัด) → timer 0 + magnetic 1 (ปั๊มเดิน) → magnetic 0 → timer 1
+// ช่วงวัดของบ่อ pre (ปั๊มหยุดและ timer กำลังนับ): เปิดเมื่อ magnetic เปลี่ยนเป็น 0 และปิดเมื่อ timer หรือ magnetic เปลี่ยนเป็น 1
+// เวลาที่ตั้งบน timer คือช่วง timer = 0 (ยืนยันจาก pump_events 2026-12-20: ตั้ง 28 นาที ได้ 28:00 พอดี) ครบเวลาแล้วจึงเป็น 1
+// ลำดับจริง: magnetic 0 → (timer นับ = ช่วงวัด) → timer 1 → timer 0 + magnetic 1 (ปั๊มเดิน) → magnetic 0
 // ตรวจใน relayTask ทุก 10 ms จึงไม่พลาดแม้ loop() จะบล็อกตอนส่ง HTTPS
 // คืน true ถ้าช่วงเปิดอยู่ โดย seq เพิ่มทุกครั้งที่เปิดช่วงใหม่ และ openedMs คือ millis() ตอนเปิด
 bool pumpWindow(uint32_t& seq, unsigned long& openedMs);
