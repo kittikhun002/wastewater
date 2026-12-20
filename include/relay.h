@@ -3,15 +3,28 @@
 
 // Relay 30A (T90-5VDC, jumper H) ที่ IO26 ต่อไฟ L ของระบบปั๊มผ่าน COM-NC
 // LOW = ระบบเดินปกติ, HIGH = ตัดไฟระบบ
+// Magnetic ที่ IO25 เป็น INPUT_PULLUP: หน้าสัมผัสปิด = 1 (LOW), เปิด = 0 (HIGH)
 //
 // Timer DH48S-2Z ที่ IO27 (INPUT_PULLUP) ต่อหน้าสัมผัส NC2(4) กับ COM2(1)=GND
-// 0 = หน้าสัมผัสปิด (timer ไม่มีไฟ หรือกำลังนับ), 1 = หน้าสัมผัสเปิด (นับครบ หรือสายขาด)
+// กลับลอจิกจากระดับ GPIO: 1 = หน้าสัมผัสปิด (LOW), 0 = หน้าสัมผัสเปิด (HIGH)
 
 void relayBegin();          // เรียกเป็นอย่างแรกใน setup()
 void relayStartTask();      // รับคำสั่ง cut / run / status ทาง Serial และเฝ้าดู timer (ใช้ได้แม้ WiFi ยังไม่ต่อ)
 void relaySetCut(bool cut);
 bool relayIsCut();
-int  timerLevel();          // 0 หรือ 1 หลัง debounce
+int  timerLevel();          // สถานะกลับลอจิกหลัง debounce: ปิด = 1, เปิด = 0
+int  magneticLevel();       // เหมือน timerLevel(): ปิด = 1, เปิด = 0
+
+// ช่วงวัดของบ่อ pre (ช่วงที่ปั๊มหยุด): เปิดเมื่อ magnetic เปลี่ยนเป็น 0 และปิดเมื่อ timer เปลี่ยนเป็น 1
+// ลำดับจริงที่ปั๊ม: timer 1 → magnetic 1 → timer 0 → magnetic 0 → (ช่วงวัด) → timer 1
+// ตรวจใน relayTask ทุก 10 ms จึงไม่พลาดแม้ loop() จะบล็อกตอนส่ง HTTPS
+// คืน true ถ้าช่วงเปิดอยู่ โดย seq เพิ่มทุกครั้งที่เปิดช่วงใหม่ และ openedMs คือ millis() ตอนเปิด
+bool pumpWindow(uint32_t& seq, unsigned long& openedMs);
+
+// ล้าง WiFi ที่จำไว้: กดปุ่ม BOOT (IO0) ค้าง 3 วินาทีหลังบอร์ดบูตแล้ว หรือพิมพ์ wifireset ทาง Serial
+// บอร์ดจะรีสตาร์ทแล้ว setup() เรียก consumeWifiResetRequest() เพื่อเปิดหน้าตั้งค่าทันที
+// (token และ device_type ยังอยู่ แก้ได้ในหน้าตั้งค่าเดียวกัน)
+bool consumeWifiResetRequest();
 
 // RPC จาก ThingsBoard: setRelay (params true = ตัดไฟ, false = ปกติ) และ getRelay
 // คืน true เมื่อเป็นคำสั่งของ relay โดย reply คือ JSON ที่ต้องตอบกลับ

@@ -14,24 +14,49 @@
 #include <esp_idf_version.h>
 #include <esp_ota_ops.h>
 #include "supabase_root_ca.h"
+#include "relay.h"
 
 // ===== Global Variables =====
 Preferences  preferences;
 char         tb_token[40]    = "";
 char         device_type[10] = "pre"; // "pre" หรือ "post" — ตั้งค่าผ่าน WiFiManager
-String       current_version = "1.8.7"; // ส่ง firmware version เข้า Supabase ด้วย
+String       current_version = "1.9.0"; // ส่ง firmware version เข้า Supabase ด้วย
 
 Receiver4_20 sensor_ph(&Wire, 0x44);
 Receiver4_20 sensor_do(&Wire, 0x45);
 bool  ph_ready = false, do_ready = false;
-bool  ph_valid = false, do_valid = false; // อ่านค่าสำเร็จในรอบล่าสุดหรือไม่
-float phValue  = 0,     doValue  = 0;
+
+struct Reading {
+  bool  phOk = false, doOk = false; // อ่านค่าสำเร็จหรือไม่
+  float ph = 0, dov = 0;
+  bool any() const { return phOk || doOk; }
+};
+
+// ค่าที่รอส่ง: ส่งด้วย ts = readingSlot จนกว่าจะสำเร็จ หรือมีค่าใหม่ (readingSeq เปลี่ยน) มาแทน
+Reading  reading;
+time_t   readingSlot = 0;
+uint32_t readingSeq  = 0;
 
 const char*  mqtt_server = "thingsboard.lesyslab.com";
 const char*  supabase_url = "https://fgxfduyzrxxtkyyvlzoy.supabase.co/functions/v1/ingest";
 const char*  ntp_server_1 = "pool.ntp.org";
 const char*  ntp_server_2 = "time.google.com";
 const time_t TELEMETRY_INTERVAL_SECONDS = 600;
+// บ่อ pre: วัดรอบปั๊มละครั้ง หลัง magnetic = 0 ไปแล้ว PRE_SETTLE_MS ถ้า timer ยังไม่เป็น 1
+// env test กำหนดค่าเองผ่าน build_flags เพื่อทดสอบกับรอบปั๊มสั้นๆ ได้
+#ifndef PRE_SETTLE_MS_CFG
+#define PRE_SETTLE_MS_CFG 300000UL // 5 นาที: รอน้ำและหัววัดนิ่ง
+#endif
+#ifndef PRE_SAMPLES_CFG
+#define PRE_SAMPLES_CFG 5          // อ่านหลายครั้งแล้วเฉลี่ยเป็นค่าเดียว
+#endif
+#ifndef PRE_SAMPLE_GAP_MS_CFG
+#define PRE_SAMPLE_GAP_MS_CFG 2000UL
+#endif
+const unsigned long PRE_SETTLE_MS      = PRE_SETTLE_MS_CFG;
+const int           PRE_SAMPLES        = PRE_SAMPLES_CFG;
+const unsigned long PRE_SAMPLE_GAP_MS  = PRE_SAMPLE_GAP_MS_CFG;
+const time_t        SUPABASE_MAX_AGE_S = 23 * 3600; // Edge Function ปฏิเสธค่าที่เก่ากว่า 24 ชม.
 const time_t MIN_VALID_EPOCH = 1700000000; // 2023-11-14; rejects unsynchronized RTC values
 const uint32_t      WDT_TIMEOUT_SECONDS  = 90;          // รีบูตอัตโนมัติถ้า loop ค้างเกิน 90 วินาที
 const uint32_t      WDT_SETUP_SECONDS    = 900;         // เพดานเวลาของ setup() (รวมหน้าตั้งค่า WiFi)
@@ -206,16 +231,16 @@ bool isLoopCurrentValid(float mA) {
 }
 
 // ===== Read Sensors (ทั้งสองบ่ออ่านทั้ง pH และ DO) =====
-void readSensors() {
-  ph_valid = do_valid = false; // กันค่ารอบเก่าถูกส่งซ้ำเมื่ออ่านไม่สำเร็จ
+Reading readSensors() {
+  Reading r;
 
 #ifdef SIMULATE_SENSORS
   // บอร์ดสำรองที่ไม่มีเซนเซอร์: ค่าจำลอง ใช้เฉพาะ env test
-  phValue = 7.0f + random(-50, 51) / 100.0f;
-  doValue = 5.0f + random(-100, 101) / 100.0f;
-  ph_valid = do_valid = true;
-  Serial.printf("🧪 SIMULATED pH: %.2f DO: %.2f\n", phValue, doValue);
-  return;
+  r.ph  = 7.0f + random(-50, 51) / 100.0f;
+  r.dov = 5.0f + random(-100, 101) / 100.0f;
+  r.phOk = r.doOk = true;
+  Serial.printf("🧪 SIMULATED pH: %.2f DO: %.2f\n", r.ph, r.dov);
+  return r;
 #endif
 
   // เลือกค่า calibration ตามบ่อ
@@ -230,9 +255,9 @@ void readSensors() {
       float raw  = constrain(mA, 4.0, 20.0);
       float corr = raw + calculateError(raw, m, c);
       // ค่า calibration ดันค่าเกินช่วงได้เล็กน้อยที่ 20 mA ซึ่ง Supabase จะปฏิเสธ
-      phValue    = constrain(((corr - 4.0) / 16.0) * 14.0, 0.0, 14.0);
-      ph_valid   = true;
-      Serial.printf("pH: %.2f (I=%.3f mA)\n", phValue, corr);
+      r.ph       = constrain(((corr - 4.0) / 16.0) * 14.0, 0.0, 14.0);
+      r.phOk     = true;
+      Serial.printf("pH: %.2f (I=%.3f mA)\n", r.ph, corr);
     } else {
       Serial.printf("❌ pH loop current out of range (I=%.3f mA)\n", mA);
     }
@@ -248,9 +273,9 @@ void readSensors() {
     if (isLoopCurrentValid(mA)) {
       float raw  = constrain(mA, 4.0, 20.0);
       float corr = raw + calculateError(raw, m, c);
-      doValue    = constrain(((corr - 4.0) / 16.0) * 20.0, 0.0, 20.0);
-      do_valid   = true;
-      Serial.printf("DO: %.2f mg/L (I=%.3f mA)\n", doValue, corr);
+      r.dov      = constrain(((corr - 4.0) / 16.0) * 20.0, 0.0, 20.0);
+      r.doOk     = true;
+      Serial.printf("DO: %.2f mg/L (I=%.3f mA)\n", r.dov, corr);
     } else {
       Serial.printf("❌ DO loop current out of range (I=%.3f mA)\n", mA);
     }
@@ -264,7 +289,35 @@ void readSensors() {
     Wire.end();
     Wire.begin();
   }
+  return r;
 }
+
+// บ่อ pre: อ่านหลายครั้งแล้วเฉลี่ยแยกแต่ละช่อง ช่องที่อ่านไม่ได้เลยจะไม่ส่ง
+Reading readSensorsAveraged(int samples, unsigned long gapMs) {
+  float phSum = 0, doSum = 0;
+  int   phN = 0, doN = 0;
+  for (int i = 0; i < samples; i++) {
+    if (i > 0) { esp_task_wdt_reset(); delay(gapMs); }
+    Reading one = readSensors();
+    if (one.phOk) { phSum += one.ph;  phN++; }
+    if (one.doOk) { doSum += one.dov; doN++; }
+  }
+  Reading r;
+  r.phOk = phN > 0;
+  r.doOk = doN > 0;
+  if (r.phOk) r.ph  = phSum / phN;
+  if (r.doOk) r.dov = doSum / doN;
+  Serial.printf("📊 เฉลี่ย %d ครั้ง: pH %s (%d) DO %s (%d)\n", samples,
+                r.phOk ? String(r.ph, 2).c_str() : "-", phN,
+                r.doOk ? String(r.dov, 2).c_str() : "-", doN);
+  return r;
+}
+
+bool isPreStation() {
+  return strcmp(device_type, "pre") == 0;
+}
+
+
 
 // ===== Supabase =====
 // คืน true เมื่อไม่ต้องลองส่งรอบนี้อีก (สำเร็จ หรือถูกปฏิเสธแบบที่ส่งซ้ำก็ไม่ผ่าน)
@@ -274,8 +327,8 @@ bool sendToSupabase(time_t slot) {
   doc["device_type"] = device_type;
   // Edge Function ต้องรับฟิลด์นี้ก่อนปล่อย OTA: ถ้าตอบ 400 จะไม่ส่งซ้ำและข้อมูลรอบนั้นหาย
   doc["version"]     = current_version;
-  if (ph_valid) doc["ph"] = phValue;
-  if (do_valid) doc["do"] = doValue;
+  if (reading.phOk) doc["ph"] = reading.ph;
+  if (reading.doOk) doc["do"] = reading.dov;
   String body;
   serializeJson(doc, body);
 
@@ -317,6 +370,8 @@ bool isDeviceTypeValid(const String& type) {
 // ===== Setup =====
 void setup() {
   Serial.begin(115200);
+  relayBegin();
+  relayStartTask();
   setWatchdog(WDT_SETUP_SECONDS); // คุมตั้งแต่บูต: WiFiManager/TLS ตอนบูตก็ค้างได้
   Wire.begin();
 
@@ -347,7 +402,15 @@ void setup() {
   // ต่อครั้งเดียวไม่ติดบ่อย (วัดได้ราว 1 ใน 3 ของการบูต) จึงลองซ้ำก่อนเปิดหน้าตั้งค่า
   wm.setConnectRetries(6);
   wm.setConnectTimeout(15);
-  if (!wm.autoConnect(apName.c_str())) { delay(3000); ESP.restart(); }
+  if (consumeWifiResetRequest()) {
+    // เปิดหน้าตั้งค่าทันทีโดยไม่ล้าง WiFi เดิม (resetSettings ล้างไม่ออกบน core นี้)
+    // บันทึก WiFi ใหม่แล้วจะใช้แทนอันเดิม ถ้าหมดเวลาโดยไม่ได้ตั้ง จะรีสตาร์ทกลับไปใช้ WiFi เดิม
+    Serial.println("📶 WiFi reset requested: opening config portal");
+    wm.setBreakAfterConfig(true);
+    if (!wm.startConfigPortal(apName.c_str()) && WiFi.status() != WL_CONNECTED) {
+      delay(3000); ESP.restart();
+    }
+  } else if (!wm.autoConnect(apName.c_str())) { delay(3000); ESP.restart(); }
 
   // WiFi ต่อได้แต่ไม่มี token หรือชนิดบ่อผิด: เปิดหน้าตั้งค่าให้แก้ เพราะแก้จากระยะไกลไม่ได้
   // (ไม่มี token จะรีสตาร์ทวนทุก 20 นาที ส่วนชนิดบ่อผิดจะส่ง Supabase และ OTA ไม่ได้)
@@ -391,6 +454,9 @@ void setup() {
   Serial.println("\n===========================");
   Serial.println("🚀 Wastewater V" + current_version);
   Serial.println("📍 บ่อ: " + String(device_type));
+  if (isPreStation())
+    Serial.printf("⏳ รอ %lu วินาทีหลังเปิดช่วงวัด แล้วอ่าน %d ครั้ง ห่างกัน %lu ms\n",
+                  PRE_SETTLE_MS / 1000UL, PRE_SAMPLES, PRE_SAMPLE_GAP_MS);
   Serial.println("===========================");
 
   // UTC epoch time is shared by both boards; timezone is intentionally zero.
@@ -480,56 +546,101 @@ void loop() {
     configTime(0, 0, ntp_server_1, ntp_server_2);
   }
 
-  // Measure once per UTC-aligned 10-minute slot. Both boards therefore use
-  // exactly the same client-supplied ThingsBoard timestamp for each period.
-  static time_t lastMeasuredSlot = 0;
-  static time_t lastSentSlot = 0;
-  static unsigned long lastPublishTry = 0;
+  // ===== วัดค่า =====
+  // post: วัด 1 ครั้งต่อช่อง 10 นาที (UTC) เหมือนเดิม
+  // pre:  วัดรอบปั๊มละครั้ง หลังเปิดช่วงวัดแล้ว PRE_SETTLE_MS โดย ts ปัดลงเป็นช่อง 10 นาที
+  //       ทั้งสองบ่อจึงใช้ ts ชุดเดียวกัน และ Supabase รับได้โดยไม่ต้องแก้
+  static uint32_t lastCycleSeq = 0;   // pre: รอบปั๊มล่าสุดที่จัดการแล้ว (วัดแล้วหรือข้าม)
+  bool preCycleWaiting = false;       // pre: ช่วงวัดเปิดอยู่และยังไม่ได้วัด
   if (isTimeSynchronized()) {
     time_t slot = alignedTelemetrySlot();
-
-    if (slot > lastMeasuredSlot) {
-      lastMeasuredSlot = slot;
-      readSensors();
+    if (!isPreStation()) {
+      if (slot > readingSlot) {
+        reading = readSensors();
+        readingSlot = slot;
+        readingSeq++;
+      }
+    } else {
+      uint32_t seq;
+      unsigned long openedMs;
+      if (pumpWindow(seq, openedMs) && seq != lastCycleSeq) {
+        preCycleWaiting = true;
+        if (millis() - openedMs >= PRE_SETTLE_MS) {
+          lastCycleSeq = seq;
+          preCycleWaiting = false;
+          if (slot == readingSlot) {
+            // รอบปั๊มสั้นกว่า 10 นาทีจนมีสองรอบในช่องเดียว: เก็บรอบแรกไว้
+            Serial.println("⏭️ ช่องนี้มีค่าแล้ว ข้ามรอบปั๊มนี้");
+          } else {
+            Serial.printf("🧪 รอบปั๊ม #%u: วัดค่า\n", (unsigned)seq);
+            Reading r = readSensorsAveraged(PRE_SAMPLES, PRE_SAMPLE_GAP_MS);
+            esp_task_wdt_reset();
+            if (r.any()) {
+              reading = r;
+              readingSlot = slot;
+              readingSeq++;
+            }
+          }
+        }
+      }
     }
+  }
 
-    if (slot > lastSentSlot && slot == lastMeasuredSlot && client.connected() &&
-        millis() - lastPublishTry >= 5000) {
+  // ===== ส่ง ThingsBoard =====
+  static uint32_t tbSentSeq = 0;
+  static time_t lastHeartbeatSlot = 0;
+  static unsigned long lastPublishTry = 0;
+  if (client.connected() && millis() - lastPublishTry >= 5000) {
+    time_t ts = 0;
+    bool withValues = false;
+    if (readingSeq != tbSentSeq) {
+      ts = readingSlot;
+      withValues = true;
+    } else if (isPreStation() && isTimeSynchronized() && alignedTelemetrySlot() > lastHeartbeatSlot &&
+               alignedTelemetrySlot() > readingSlot) {
+      // pre ไม่มีค่าในช่องนี้ (ยังไม่ถึงรอบปั๊ม): ส่งแค่ version/device_type ให้รู้ว่ายังออนไลน์
+      ts = alignedTelemetrySlot();
+    }
+    if (ts > 0) {
       lastPublishTry = millis();
       StaticJsonDocument<384> doc;
-      doc["ts"] = (uint64_t)slot * 1000ULL;
+      doc["ts"] = (uint64_t)ts * 1000ULL;
       JsonObject values = doc.createNestedObject("values");
       values["version"]     = current_version;
       values["device_type"] = device_type;
 
       // ใช้ Key มาตรฐาน "ph" และ "do" ตรงๆ เลย
-      if (ph_valid) values["ph"] = phValue;
-      if (do_valid) values["do"] = doValue;
+      if (withValues && reading.phOk) values["ph"] = reading.ph;
+      if (withValues && reading.doOk) values["do"] = reading.dov;
 
       char payload[384];
       serializeJson(doc, payload, sizeof(payload));
       if (client.publish("v1/devices/me/telemetry", payload)) {
-        lastSentSlot = slot;
+        if (withValues) tbSentSeq = readingSeq;
+        lastHeartbeatSlot = ts;
         lastDeliveryMs = millis();
         Serial.println("📤 Sent: " + String(payload));
       } else {
-        Serial.println("❌ Telemetry publish failed; will retry this slot");
+        Serial.println("❌ Telemetry publish failed; will retry");
       }
     }
   }
 
-  // ส่ง Supabase แยกจาก ThingsBoard: ทางหนึ่งล่มอีกทางยังส่งได้ ลองใหม่ทุก 60 วินาทีภายใน slot
-  static time_t lastSupabaseSlot = 0;
-  static time_t lastSupabaseTrySlot = 0;
+  // ส่ง Supabase แยกจาก ThingsBoard: ทางหนึ่งล่มอีกทางยังส่งได้ ลองใหม่ทุก 60 วินาทีจนกว่าจะมีค่าใหม่มาแทน
+  static uint32_t sbSentSeq = 0;
+  static uint32_t sbTrySeq = 0;
   static unsigned long lastSupabaseTry = 0;
-  if (lastMeasuredSlot > lastSupabaseSlot && alignedTelemetrySlot() == lastMeasuredSlot &&
-      (ph_valid || do_valid) && WiFi.status() == WL_CONNECTED && strlen(tb_token) >= 5 &&
-      (lastSupabaseTrySlot != lastMeasuredSlot || millis() - lastSupabaseTry > 60000)) {
-    lastSupabaseTrySlot = lastMeasuredSlot;
-    esp_task_wdt_reset();
-    if (sendToSupabase(lastMeasuredSlot)) lastSupabaseSlot = lastMeasuredSlot;
-    lastSupabaseTry = millis();
-    esp_task_wdt_reset();
+  if (readingSeq != sbSentSeq) {
+    if (!reading.any() || time(nullptr) - readingSlot > SUPABASE_MAX_AGE_S) {
+      sbSentSeq = readingSeq; // ไม่มีค่าให้ส่ง หรือเก่าจน Edge Function ไม่รับแล้ว
+    } else if (WiFi.status() == WL_CONNECTED && strlen(tb_token) >= 5 &&
+               (sbTrySeq != readingSeq || millis() - lastSupabaseTry > 60000)) {
+      sbTrySeq = readingSeq;
+      esp_task_wdt_reset();
+      if (sendToSupabase(readingSlot)) sbSentSeq = readingSeq;
+      lastSupabaseTry = millis();
+      esp_task_wdt_reset();
+    }
   }
 
   // ไม่มีข้อมูลออกเลยแม้การเชื่อมต่อจะดูปกติ ให้รีสตาร์ทกู้คืน
@@ -548,11 +659,12 @@ void loop() {
   }
 
   // รีสตาร์ทล้าง RAM ทุก 7 วัน (หลังส่งทั้ง TB + Supabase เสร็จ) หรือเมื่อ Heap แตกเหลือน้อยเกินไป (ไม่ต้องรอ Supabase เพราะ TLS อาจล้มเหลวจาก Heap ไม่พอ)
-  bool tbSentCurrentSlot = lastMeasuredSlot > 0 && lastSentSlot == lastMeasuredSlot;
-  bool supabaseDoneOrSkipped = lastSupabaseSlot == lastMeasuredSlot || !(ph_valid || do_valid) ||
-                               millis() >= SCHEDULED_RESTART_MS + 600000UL;
-  bool scheduledDue = tbSentCurrentSlot && supabaseDoneOrSkipped && millis() >= SCHEDULED_RESTART_MS;
-  bool lowHeapDue   = tbSentCurrentSlot && millis() > 1800000UL && ESP.getMaxAllocHeap() < MIN_CONTIGUOUS_HEAP;
+  // ไม่รีสตาร์ทระหว่างรอวัดรอบปั๊ม เพราะค่ารอบนั้นจะหาย
+  // pre อาจยังไม่มีรอบปั๊มเลย จึงไม่ต้องรอให้มีค่าก่อน
+  bool tbDone = (readingSeq > 0 || isPreStation()) && tbSentSeq == readingSeq && !preCycleWaiting;
+  bool supabaseDoneOrSkipped = sbSentSeq == readingSeq || millis() >= SCHEDULED_RESTART_MS + 600000UL;
+  bool scheduledDue = tbDone && supabaseDoneOrSkipped && millis() >= SCHEDULED_RESTART_MS;
+  bool lowHeapDue   = tbDone && millis() > 1800000UL && ESP.getMaxAllocHeap() < MIN_CONTIGUOUS_HEAP;
   if (scheduledDue || lowHeapDue) {
     Serial.printf("🧹 %s restart (uptime=%lu s, maxAlloc=%u)\n",
                   lowHeapDue ? "Low-heap" : "Scheduled",

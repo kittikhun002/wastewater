@@ -1,7 +1,7 @@
 // รับค่า pH/DO จาก ESP32 แล้วบันทึกลง measurement_data
 //   POST /functions/v1/ingest
 //   header: x-device-token: <ThingsBoard access token ของบอร์ด>
-//   body:   {"ts": <epoch ms>, "device_type": "pre"|"post", "ph": 7.1, "do": 5.2}
+//   body:   {"ts": <epoch ms>, "device_type": "pre"|"post", "ph": 7.1, "do": 5.2, "version": "1.8.7"}
 // ต้องปิด "Verify JWT" ของฟังก์ชันนี้ เพราะบอร์ดยืนยันตัวตนด้วย x-device-token แทน
 
 const SLOT_MS = 600_000; // ตรงกับ TELEMETRY_INTERVAL_SECONDS ใน firmware
@@ -9,13 +9,23 @@ const MAX_AGE_MS = 24 * 3600_000;
 const MAX_FUTURE_MS = 5 * 60_000;
 const MAX_BODY = 1024;
 
-type Reading = { ts: number; device_type: string; ph: number | null; do: number | null };
+type Reading = {
+  ts: number;
+  device_type: string;
+  ph: number | null;
+  do: number | null;
+  version: string | null;
+};
 type Save = (tokenHash: string, r: Reading) => Promise<string>;
 
 const reply = (status: number, result: string) => Response.json({ result }, { status });
 
 const inRange = (v: unknown, max: number) =>
   v === null || (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= max);
+
+// version ผิดรูปแบบไม่ปฏิเสธทั้งคำขอ เพราะบอร์ดไม่ส่งซ้ำเมื่อได้ 4xx และค่าวัดรอบนั้นจะหาย
+const cleanVersion = (v: unknown) =>
+  typeof v === "string" && /^[0-9A-Za-z.+-]{1,20}$/.test(v) ? v : null;
 
 export function parseReading(raw: string, now: number): Reading | string {
   let b;
@@ -25,14 +35,14 @@ export function parseReading(raw: string, now: number): Reading | string {
     return "invalid_json";
   }
   if (typeof b !== "object" || b === null || Array.isArray(b)) return "invalid_json";
-  const { ts, device_type, ph = null, do: doValue = null } = b;
+  const { ts, device_type, ph = null, do: doValue = null, version } = b;
   if (!Number.isInteger(ts) || ts % SLOT_MS !== 0) return "invalid_ts";
   if (ts > now + MAX_FUTURE_MS || ts < now - MAX_AGE_MS) return "ts_out_of_range";
   if (device_type !== "pre" && device_type !== "post") return "invalid_device_type";
   if (!inRange(ph, 14)) return "invalid_ph";
   if (!inRange(doValue, 20)) return "invalid_do";
   if (ph === null && doValue === null) return "no_values";
-  return { ts, device_type, ph, do: doValue };
+  return { ts, device_type, ph, do: doValue, version: cleanVersion(version) };
 }
 
 async function sha256Hex(s: string): Promise<string> {
@@ -97,6 +107,7 @@ if (deno) {
           p_measured_at: new Date(r.ts).toISOString(),
           p_ph: r.ph,
           p_do: r.do,
+          p_version: r.version,
         }),
       });
       if (!res.ok) throw new Error(`rpc ${res.status}: ${await res.text()}`);

@@ -2,10 +2,50 @@
 #include <ArduinoJson.h>
 
 static const uint8_t RELAY_PIN = 26;
+static const uint8_t INPUT_PIN = 25;
 static const uint8_t TIMER_PIN = 27;
+static const uint8_t BOOT_PIN = 0;                    // ปุ่ม BOOT บนบอร์ด
+static const unsigned long WIFI_RESET_HOLD_MS = 3000;
+static const uint32_t WIFI_RESET_MAGIC = 0x3F1E7E5E;
+RTC_NOINIT_ATTR static uint32_t wifiResetMarker;      // คงอยู่ข้าม ESP.restart()
 static const unsigned long TIMER_DEBOUNCE_MS = 50;
 static volatile bool relayCut = false;
 static volatile int timerState = 0;
+static volatile int magneticState = 0;
+
+static portMUX_TYPE windowMux = portMUX_INITIALIZER_UNLOCKED;
+static bool windowOpen = false;
+static uint32_t windowSeq = 0;
+static unsigned long windowOpenedMs = 0;
+
+static void openWindow() {
+  portENTER_CRITICAL(&windowMux);
+  windowOpen = true;
+  windowSeq++;
+  windowOpenedMs = millis();
+  portEXIT_CRITICAL(&windowMux);
+}
+
+static bool closeWindow() {
+  portENTER_CRITICAL(&windowMux);
+  bool wasOpen = windowOpen;
+  windowOpen = false;
+  portEXIT_CRITICAL(&windowMux);
+  return wasOpen;
+}
+
+bool pumpWindow(uint32_t& seq, unsigned long& openedMs) {
+  portENTER_CRITICAL(&windowMux);
+  bool open = windowOpen;
+  seq = windowSeq;
+  openedMs = windowOpenedMs;
+  portEXIT_CRITICAL(&windowMux);
+  return open;
+}
+
+static int readTimerState() {
+  return digitalRead(TIMER_PIN) == LOW ? 1 : 0;
+}
 
 void relayBegin() {
   // ตั้งระดับก่อนเปลี่ยนเป็น output กัน relay กระตุกตอนบูต
@@ -13,9 +53,14 @@ void relayBegin() {
   pinMode(RELAY_PIN, OUTPUT);
   digitalWrite(RELAY_PIN, LOW);
 
+  pinMode(INPUT_PIN, INPUT_PULLUP);
   pinMode(TIMER_PIN, INPUT_PULLUP);
+  pinMode(BOOT_PIN, INPUT_PULLUP);
   delay(5); // รอระดับจาก pull-up นิ่ง
-  timerState = digitalRead(TIMER_PIN);
+  timerState = readTimerState();
+  magneticState = digitalRead(INPUT_PIN) == LOW ? 1 : 0;
+  // บูตกลางช่วงที่ปั๊มหยุด (เช่น ไฟดับแล้วกลับมา): นับเวลารอจากตอนบูต
+  if (magneticState == 0 && timerState == 0) openWindow();
 }
 
 void relaySetCut(bool cut) {
@@ -28,30 +73,82 @@ bool relayIsCut() { return relayCut; }
 
 int timerLevel() { return timerState; }
 
+int magneticLevel() { return magneticState; }
+
 static void printTimer() {
-  Serial.println(timerState ? "⏱️ Timer: 1 (หน้าสัมผัสเปิด = นับครบ)"
-                            : "⏱️ Timer: 0 (หน้าสัมผัสปิด = ไม่มีไฟ/กำลังนับ)");
+  Serial.println(timerState ? "⏱️ Timer: 1 (หน้าสัมผัสปิด, GPIO LOW)"
+                            : "⏱️ Timer: 0 (หน้าสัมผัสเปิด, GPIO HIGH)");
+}
+
+static void printMagnetic() {
+  Serial.println(magneticState ? "Magnetic: 1 (หน้าสัมผัสปิด, GPIO LOW)"
+                               : "Magnetic: 0 (หน้าสัมผัสเปิด, GPIO HIGH)");
+}
+
+static void pollMagnetic() {
+  static int lastRaw = magneticState;
+  static unsigned long changedAt = millis();
+  int raw = digitalRead(INPUT_PIN) == LOW ? 1 : 0;
+  if (raw != lastRaw) {
+    lastRaw = raw;
+    changedAt = millis();
+  } else if (raw != magneticState && millis() - changedAt >= TIMER_DEBOUNCE_MS) {
+    magneticState = raw;
+    printMagnetic();
+    if (raw == 0) {
+      openWindow();
+      Serial.println("▶️ เปิดช่วงวัด (magnetic = 0)");
+    }
+  }
 }
 
 // รับค่าใหม่เมื่อระดับคงที่ครบเวลา debounce เท่านั้น
 static void pollTimer() {
   static int lastRaw = timerState;
   static unsigned long changedAt = millis();
-  int raw = digitalRead(TIMER_PIN);
+  int raw = readTimerState();
   if (raw != lastRaw) {
     lastRaw = raw;
     changedAt = millis();
   } else if (raw != timerState && millis() - changedAt >= TIMER_DEBOUNCE_MS) {
     timerState = raw;
     printTimer();
+    if (raw == 1 && closeWindow()) Serial.println("⏹️ ปิดช่วงวัด (timer = 1)");
+  }
+}
+
+static void requestWifiReset() {
+  Serial.println("📶 รีสตาร์ทเข้าหน้าตั้งค่า WiFi...");
+  wifiResetMarker = WIFI_RESET_MAGIC;
+  delay(200);
+  ESP.restart();
+}
+
+bool consumeWifiResetRequest() {
+  bool requested = wifiResetMarker == WIFI_RESET_MAGIC;
+  wifiResetMarker = 0;
+  return requested;
+}
+
+// กดค้างครบเวลาจึงล้าง กันกดโดนแป๊บเดียว
+static void pollBootButton() {
+  static unsigned long pressedAt = 0;
+  if (digitalRead(BOOT_PIN) == LOW) {
+    if (pressedAt == 0) pressedAt = millis() | 1;
+    else if (millis() - pressedAt >= WIFI_RESET_HOLD_MS) requestWifiReset();
+  } else {
+    pressedAt = 0;
   }
 }
 
 static void relayTask(void*) {
   String line;
   printTimer(); // แสดงค่าเริ่มต้นตอนบูต
+  printMagnetic();
   for (;;) {
     pollTimer();
+    pollMagnetic();
+    pollBootButton();
     while (Serial.available()) {
       char ch = Serial.read();
       if (ch != '\n' && ch != '\r') {
@@ -64,9 +161,17 @@ static void relayTask(void*) {
       else if (line == "run") relaySetCut(false);
       else if (line == "status") {
         Serial.println(relayCut ? "Relay: CUT" : "Relay: RUN");
+        printMagnetic();
         printTimer();
+        uint32_t seq;
+        unsigned long openedMs;
+        if (pumpWindow(seq, openedMs))
+          Serial.printf("ช่วงวัด #%u เปิดมาแล้ว %lu วินาที\n", (unsigned)seq, (millis() - openedMs) / 1000UL);
+        else
+          Serial.println("ช่วงวัด: ปิด");
       }
-      else if (line.length() > 0) Serial.println("คำสั่ง: cut | run | status");
+      else if (line == "wifireset") requestWifiReset();
+      else if (line.length() > 0) Serial.println("คำสั่ง: cut | run | status | wifireset");
       line = "";
     }
     vTaskDelay(pdMS_TO_TICKS(10));

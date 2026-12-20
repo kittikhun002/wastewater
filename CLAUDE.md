@@ -6,10 +6,12 @@ Final project (Computer Engineering, RMUTT): water-quality monitoring for the Pr
 - Board: IOXESP32+ (ESP32) with two IOXESP32 4-20mA Receiver shields on I2C: `0x44` = pH (0–14), `0x45` = DO (0–20 mg/L). The 4–20 mA signal comes from a Mettler Toledo M200 transmitter.
 - Linear calibration `error = m*I - c`, separate `pre_*` / `post_*` constants.
 - WiFiManager captive portal (AP `Wastewater-XXXX`) sets WiFi, ThingsBoard token and `device_type` (`pre` | `post`). These are stored in NVS (`Preferences`, namespace `wastewater`).
-- NTP in UTC. Takes one reading per UTC-aligned 10-minute slot and publishes MQTT to `thingsboard.lesyslab.com:1883` on topic `v1/devices/me/telemetry`, with explicit `ts`. The same reading also goes to Supabase (`supabase/functions/ingest`, header `x-device-token`), retried every 60 s within the slot. The firmware does not buffer offline data: if a slot is missed, that reading is lost.
+- NTP in UTC. `post` takes one reading per UTC-aligned 10-minute slot; `pre` takes one per pump cycle (see below). Publishes MQTT to `thingsboard.lesyslab.com:1883` on topic `v1/devices/me/telemetry`, with explicit `ts`. The same reading also goes to Supabase (`supabase/functions/ingest`, header `x-device-token`), retried every 60 s until it succeeds or a newer reading replaces it. Only the latest reading is kept; there is no offline buffer.
 - A channel whose loop current is outside 3.6–20.5 mA (wire cut, no power, saturated) is not sent at all, rather than sent as 0. pH and DO are clamped to 0–14 and 0–20.
 - Self-recovery (since 1.8.5): task watchdog is always armed (setup 15 min, OTA download 10 min, loop 90 s). The board restarts when ThingsBoard has been offline for 20 min (6 h if Supabase still works), when nothing was delivered for 2 h, after 7 days of uptime, or on low heap. The config portal has a 3-minute timeout, and it opens again on every boot while the token is missing or `device_type` is not `pre`/`post`.
-- `src/relay.cpp` (relay on IO26, timer input on IO27) is compiled in but not called from `main.cpp` yet.
+- `pre` pump-cycle mode (since 1.9.0): inputs are magnetic on IO25 and timer on IO27 (INPUT_PULLUP, contact closed = GPIO LOW = 1). The measuring window opens when magnetic goes to 0 and closes when timer goes to 1. 5 min after it opens, the board averages 5 reads 2 s apart into one reading, with `ts` floored to the 10-minute slot. Only the first reading per slot is kept. Slots without a reading get a ThingsBoard message with only `version` and `device_type`. Keep the whole pump cycle under 10 min, with the pump off for at least 6 min, or slots will be empty. Without the two inputs wired, a `pre` board measures only once per boot.
+- `src/relay.cpp` polls both inputs in its own task and drives the relay on IO26 (LOW = pumps run). The relay is controlled by Serial only (`cut`, `run`, `status`); `relayHandleRpc()` is not called from `main.cpp` yet.
+- Hold BOOT (IO0) for 3 s after boot, or send `wifireset` over Serial, to open the config portal. Token and `device_type` are kept.
 - Build with PlatformIO (`pio run`), env `esp32dev`. Env `test` is for the spare board only: OTA disabled, simulated sensors, NVS namespace `ww-test`.
 
 ## OTA via GitHub (important)
@@ -19,8 +21,9 @@ Final project (Computer Engineering, RMUTT): water-quality monitoring for the Pr
 - Release order: bump `current_version`, then commit and push, then tag and push, **then wait for the Action to finish**, and only then update `*_version.txt`. Doing it in any other order causes an OTA loop on boards running 1.8.4 or older.
 - Loop guards (since 1.8.5): after a successful flash the target version is saved in NVS (`ota_ver`). If the board still runs a different version (the release does not match `*_version.txt`), it does not flash that target again at boot, on RPC or on the offline check, only on the 24 h check. If the previous boot hung inside OTA (RTC marker), the boot check is skipped once. To retry a bad release, publish a new version number.
 - Testing OTA from ThingsBoard: send a one-way RPC whose payload contains `OTA` (for example, the RPC debug terminal widget). It only does something when `*_version.txt` differs from the board's version.
+- Updating one station only: both stations share one codebase and one release. Change only that station's `*_version.txt`. The number must match the latest release, because boards always download from `releases/latest`.
 
-## Known issues (as of 2026-12-02, firmware 1.8.5 on both boards)
+## Known issues (as of 2026-12-20, firmware 1.9.0)
 - No offline buffer: readings taken while both channels are down are lost.
 - OTA downloads use `setInsecure()` and MQTT is plain port 1883, so a network attacker could push firmware or read the token.
 - A wrong (non-empty) ThingsBoard token makes the board restart every 20 min. It does not open the config portal.
