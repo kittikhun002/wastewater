@@ -21,7 +21,7 @@
 Preferences  preferences;
 char         tb_token[40]    = "";
 char         device_type[10] = "pre"; // "pre" หรือ "post" — ตั้งค่าผ่าน WiFiManager
-String       current_version = "1.9.2"; // ส่ง firmware version เข้า Supabase ด้วย
+String       current_version = "1.9.3"; // ส่ง firmware version เข้า Supabase ด้วย
 
 Receiver4_20 sensor_ph(&Wire, 0x44);
 Receiver4_20 sensor_do(&Wire, 0x45);
@@ -44,7 +44,9 @@ const char*  supabase_pump_url = "https://fgxfduyzrxxtkyyvlzoy.supabase.co/funct
 const char*  ntp_server_1 = "pool.ntp.org";
 const char*  ntp_server_2 = "time.google.com";
 const time_t TELEMETRY_INTERVAL_SECONDS = 600;
-// บ่อ pre: วัดรอบปั๊มละครั้ง หลัง magnetic = 0 ไปแล้ว PRE_SETTLE_MS ถ้า timer ยังไม่เป็น 1
+// บ่อ pre เก็บค่าช่องละ 30 นาที (timer 28 นาที) ต้องหารด้วย 600 ลงตัว ไม่งั้น Edge Function ไม่รับ
+const time_t PRE_INTERVAL_SECONDS = 1800;
+// บ่อ pre: วัดรอบปั๊มละครั้ง หลัง magnetic = 0 และ timer = 1 ต่อเนื่องครบ PRE_SETTLE_MS
 // env test กำหนดค่าเองผ่าน build_flags เพื่อทดสอบกับรอบปั๊มสั้นๆ ได้
 #ifndef PRE_SETTLE_MS_CFG
 #define PRE_SETTLE_MS_CFG 300000UL // 5 นาที: รอน้ำและหัววัดนิ่ง
@@ -66,6 +68,7 @@ const uint32_t      WDT_OTA_SECONDS      = 600;         // เพดานเว
 const unsigned long OFFLINE_RESTART_MS   = 1200000UL;   // 20 นาที: WiFi/ThingsBoard หลุดต่อเนื่องให้รีสตาร์ท
 const unsigned long TB_ONLY_RESTART_MS   = 21600000UL;  // 6 ชม.: ThingsBoard ล่มแต่ Supabase ยังส่งได้ ไม่ต้องรีสตาร์ทถี่
 const unsigned long SUPABASE_ALIVE_MS    = 1800000UL;   // 30 นาที: Supabase เพิ่งส่งสำเร็จ ถือว่าเน็ตปกติ
+const unsigned long PRE_SUPABASE_ALIVE_MS = 4500000UL;  // 75 นาที: pre ส่งทุก 30 นาที จึงเผื่อไว้สองรอบ
 const unsigned long NO_DELIVERY_RESTART_MS = 7200000UL; // 2 ชม.: ไม่มีข้อมูลออกเลยทุกทาง (เช่น NTP ไม่ซิงค์, MQTT หลุดๆ ติดๆ)
 const unsigned long SCHEDULED_RESTART_MS = 604800000UL; // 7 วัน: รีสตาร์ทล้าง RAM หลังส่งข้อมูลเสร็จ
 const size_t        MIN_CONTIGUOUS_HEAP  = 45000;       // ขั้นต่ำที่พอเปิด TLS ได้อย่างปลอดภัย
@@ -591,7 +594,8 @@ void loop() {
     }
     // 🛡️ ถ้าหลุดต่อเนื่องเกิน 20 นาที (รวมกรณี WiFi/TCP/DNS ค้าง) ให้รีสตาร์ทกู้คืนระบบ
     // แต่ถ้า Supabase ยังส่งได้ แปลว่าเน็ตปกติและ ThingsBoard ล่มเอง รีสตาร์ทถี่ไม่ช่วยอะไร
-    bool supabaseAlive = lastSupabaseOkMs != 0 && millis() - lastSupabaseOkMs < SUPABASE_ALIVE_MS;
+    bool supabaseAlive = lastSupabaseOkMs != 0 && 
+        millis() - lastSupabaseOkMs < (isPreStation() ? PRE_SUPABASE_ALIVE_MS : SUPABASE_ALIVE_MS);
     if (offlineDuration > (supabaseAlive ? TB_ONLY_RESTART_MS : OFFLINE_RESTART_MS)) {
       Serial.printf("🔄 ออฟไลน์ต่อเนื่อง %lu นาที! กำลังรีสตาร์ทบอร์ด...\n", offlineDuration / 60000UL);
       delay(500);
@@ -612,8 +616,7 @@ void loop() {
 
   // ===== วัดค่า =====
   // post: วัด 1 ครั้งต่อช่อง 10 นาที (UTC) เหมือนเดิม
-  // pre:  วัดรอบปั๊มละครั้ง หลังเปิดช่วงวัดแล้ว PRE_SETTLE_MS โดย ts ปัดลงเป็นช่อง 10 นาที
-  //       ทั้งสองบ่อจึงใช้ ts ชุดเดียวกัน และ Supabase รับได้โดยไม่ต้องแก้
+  // pre:  วัดรอบปั๊มละครั้ง หลังเปิดช่วงวัดแล้ว PRE_SETTLE_MS โดย ts ปัดลงเป็นช่อง 30 นาที
   static uint32_t lastCycleSeq = 0;   // pre: รอบปั๊มล่าสุดที่จัดการแล้ว (วัดแล้วหรือข้าม)
   bool preCycleWaiting = false;       // pre: ช่วงวัดเปิดอยู่และยังไม่ได้วัด
   if (isTimeSynchronized()) {
@@ -631,9 +634,10 @@ void loop() {
         preCycleWaiting = true;
         if (millis() - openedMs >= PRE_SETTLE_MS) {
           lastCycleSeq = seq;
+          slot -= slot % PRE_INTERVAL_SECONDS;
           preCycleWaiting = false;
           if (slot == readingSlot) {
-            // รอบปั๊มสั้นกว่า 10 นาทีจนมีสองรอบในช่องเดียว: เก็บรอบแรกไว้
+            // รอบปั๊มสั้นกว่า 30 นาทีจนมีสองรอบในช่องเดียว: เก็บรอบแรกไว้
             Serial.println("⏭️ ช่องนี้มีค่าแล้ว ข้ามรอบปั๊มนี้");
           } else {
             Serial.printf("🧪 รอบปั๊ม #%u: วัดค่า\n", (unsigned)seq);
@@ -694,7 +698,7 @@ void loop() {
       serializeJson(doc, payload, sizeof(payload));
       if (client.publish("v1/devices/me/telemetry", payload)) {
         if (withValues) tbSentSeq = readingSeq;
-        lastHeartbeatSlot = ts;
+        if (ts > lastHeartbeatSlot) lastHeartbeatSlot = ts; // ts ของค่า pre อาจเก่ากว่า heartbeat ล่าสุด
         lastDeliveryMs = millis();
         Serial.println("📤 Sent: " + String(payload));
       } else {

@@ -151,8 +151,8 @@ void relayBegin() {
   delay(5); // รอระดับจาก pull-up นิ่ง
   timerState = readTimerState();
   magneticState = digitalRead(INPUT_PIN) == LOW ? 1 : 0;
-  // บูตกลางช่วงที่ปั๊มหยุด (เช่น ไฟดับแล้วกลับมา): นับเวลารอจากตอนบูต
-  if (!relayCut && magneticState == 0 && timerState == 0) openWindow();
+  // บูตกลางช่วงที่ timer นับอยู่ (เช่น ไฟดับแล้วกลับมา): นับเวลารอจากตอนบูต
+  if (!relayCut && magneticState == 0 && timerState == 1) openWindow();
 }
 
 void relaySetCut(bool cut) {
@@ -180,6 +180,16 @@ static void printMagnetic() {
                                : "Magnetic: 0 (หน้าสัมผัสเปิด, GPIO HIGH)");
 }
 
+// เรียกเมื่อ timer หรือ magnetic เปลี่ยนเท่านั้น: หลังจ่ายไฟคืนจึงรอรอบปั๊มถัดไปก่อนวัด
+static void updateWindow() {
+  if (!relayCut && magneticState == 0 && timerState == 1) {
+    openWindow();
+    Serial.println("▶️ เปิดช่วงวัด (magnetic = 0, timer = 1)");
+  } else if (closeWindow()) {
+    Serial.println("⏹️ ปิดช่วงวัด");
+  }
+}
+
 static void pollMagnetic() {
   static int lastRaw = magneticState;
   static unsigned long changedAt = millis();
@@ -190,10 +200,7 @@ static void pollMagnetic() {
   } else if (raw != magneticState && millis() - changedAt >= TIMER_DEBOUNCE_MS) {
     magneticState = raw;
     printMagnetic();
-    if (raw == 0 && !relayCut) {
-      openWindow();
-      Serial.println("▶️ เปิดช่วงวัด (magnetic = 0)");
-    }
+    updateWindow();
   }
 }
 
@@ -208,7 +215,7 @@ static void pollTimer() {
   } else if (raw != timerState && millis() - changedAt >= TIMER_DEBOUNCE_MS) {
     timerState = raw;
     printTimer();
-    if (raw == 1 && closeWindow()) Serial.println("⏹️ ปิดช่วงวัด (timer = 1)");
+    updateWindow();
   }
 }
 
