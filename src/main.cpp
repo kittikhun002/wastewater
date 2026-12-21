@@ -1,4 +1,6 @@
 #include <Arduino.h>
+#include <atomic>
+#include <mutex>
 #include <Wire.h>
 #include <WiFi.h>
 #include <PubSubClient.h>
@@ -21,7 +23,7 @@
 Preferences  preferences;
 char         tb_token[40]    = "";
 char         device_type[10] = "pre"; // "pre" หรือ "post" — ตั้งค่าผ่าน WiFiManager
-String       current_version = "1.9.4"; // ส่ง firmware version เข้า Supabase ด้วย
+String       current_version = "1.9.5"; // ส่ง firmware version เข้า Supabase ด้วย
 
 Receiver4_20 sensor_ph(&Wire, 0x44);
 Receiver4_20 sensor_do(&Wire, 0x45);
@@ -75,11 +77,36 @@ const size_t        MIN_CONTIGUOUS_HEAP  = 45000;       // ขั้นต่ำ
 const uint32_t      OTA_RUNNING_MAGIC    = 0x07A0B007;
 RTC_NOINIT_ATTR uint32_t ota_marker;                    // ค่าคงอยู่ข้ามการรีบูตของ Watchdog: ใช้จับว่ารอบก่อนค้างคา OTA
 bool                relay_state_sent     = false;       // ส่งสถานะ relay ให้ ThingsBoard แล้วหรือยัง
-bool                ota_requested        = false;       // แยกการเช็ก OTA ออกจาก mqttCallback
+std::atomic<bool>   ota_requested{false};       // แยกการเช็ก OTA ออกจาก mqttCallback
 unsigned long       lastDeliveryMs       = 0;           // ส่งสำเร็จล่าสุด (ทางใดก็ได้)
 unsigned long       lastSupabaseOkMs     = 0;           // Supabase ตอบ 2xx ล่าสุด (0 = ยังไม่เคย)
 WiFiClient   espClient;
 PubSubClient client(espClient);
+
+// PubSubClient shares one buffer across loop(), subscribe() and publish().
+// The callback runs synchronously under this lock and must not re-lock it.
+static std::mutex mqttMutex;
+using MqttLock = std::lock_guard<std::mutex>;
+static bool mqttWorkerStarted = false;
+static uint32_t mqttSessions = 0, relayRequests = 0, replyFailures = 0;
+static bool reportDiagnostics = true;
+
+static bool mqttConnected() {
+  MqttLock lock(mqttMutex);
+  return client.connected();
+}
+
+static bool publishReading(const char* payload) {
+  MqttLock lock(mqttMutex);
+  return client.publish("v1/devices/me/telemetry", payload);
+}
+
+static void restartWithMqttStopped() {
+  MqttLock lock(mqttMutex);
+  if (client.connected()) client.disconnect();
+  delay(500);
+  ESP.restart();
+}
 
 String version_url = "";
 String update_url  = "";
@@ -177,6 +204,9 @@ void checkAndUpdate(bool allowRepeat = false) {
     Serial.println("⚠️ OTA skipped: already flashed for " + ver + " but still running " + current_version);
     return;
   }
+  // Stop accepting power commands while flashing and rebooting.
+  MqttLock lock(mqttMutex);
+  if (client.connected()) client.disconnect();
   doUpdate(ver, allowRepeat);
 #endif
 }
@@ -193,13 +223,24 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   // ตัด/จ่ายไฟปั๊ม: ใช้ได้เฉพาะบ่อ pre ที่มี relay
   String reply;
   if (relayHandleRpc(msg, isPreStation(), reply)) {
+    ++relayRequests;
+    reportDiagnostics = true;
     replyTopic.replace("/request/", "/response/");
-    client.publish(replyTopic.c_str(), reply.c_str());
+    bool sent = client.publish(replyTopic.c_str(), reply.c_str());
+    Serial.printf("Relay RPC %s: %s (%s)\n", replyTopic.c_str(), reply.c_str(),
+                  sent ? "published" : "publish failed");
+    // Never replay a power command if its reply failed.
+    if (!sent) {
+      ++replyFailures;
+      client.disconnect();
+    }
     return;
   }
   if (msg.indexOf("OTA") >= 0) {
     // ตั้ง flag ไปรันใน loop() แทน ไม่เปิด TLS ซ้อนใน MQTT callback
     ota_requested = true;
+  } else {
+    Serial.printf("Unrecognized or invalid RPC on %s\n", replyTopic.c_str());
   }
 }
 
@@ -214,6 +255,19 @@ time_t alignedTelemetrySlot() {
 }
 
 // ===== MQTT Reconnect (มี throttle 5 วินาที) =====
+static unsigned long lastSubscribe = 0;
+
+// PubSubClient reports the SUBSCRIBE write, not the broker's SUBACK.
+static bool subscribeRpc() {
+  if (!client.subscribe("v1/devices/me/rpc/request/+")) {
+    Serial.println("RPC subscribe send failed; reconnecting");
+    client.disconnect();
+    return false;
+  }
+  lastSubscribe = millis();
+  return true;
+}
+
 void reconnect() {
   if (WiFi.status() != WL_CONNECTED || strlen(tb_token) < 5) return;
 
@@ -234,12 +288,69 @@ void reconnect() {
   Serial.print("...");
   if (client.connect(mqttClientId, tb_token, NULL)) {
     Serial.println(" ✅ Connected");
-    client.subscribe("v1/devices/me/rpc/request/+");
+    if (!subscribeRpc()) return;
     String attr = "{\"firmware_version\":\"" + current_version + "\",\"device_type\":\"" + String(device_type) + "\"}";
     client.publish("v1/devices/me/attributes", attr.c_str());
+    ++mqttSessions;
+    reportDiagnostics = true;
     relay_state_sent = false; // สถานะ relay อาจเปลี่ยนตอนออฟไลน์
   } else {
     Serial.println(" ❌ failed rc=" + String(client.state()));
+  }
+}
+
+// Called by the pre worker, or by loop() on post / if task allocation failed.
+static void serviceMqtt() {
+  MqttLock lock(mqttMutex);
+  if (WiFi.status() != WL_CONNECTED) {
+    if (client.connected()) client.disconnect();
+    return;
+  }
+  if (!client.connected()) reconnect();
+  if (!client.connected()) return;
+  if (!client.loop()) {
+    Serial.printf("MQTT lost, state=%d\n", client.state());
+    return;
+  }
+  if (!isPreStation() || !client.connected()) return;
+
+  // Refresh the same subscription without reconnecting or replaying any RPC.
+  if (millis() - lastSubscribe >= 300000UL && !subscribeRpc()) return;
+
+  // ===== สถานะ relay (pre) =====
+  // ส่งเมื่อเปลี่ยนหรือต่อใหม่ รวมถึงตอนสั่งทาง Serial: attribute = ค่าปัจจุบัน, telemetry = ประวัติ
+  static bool relayCutSent = false;
+  if (!relay_state_sent || relayCutSent != relayIsCut()) {
+    bool cut = relayIsCut();
+    const char* state = cut ? "{\"relay_cut\":true}" : "{\"relay_cut\":false}";
+    if (client.publish("v1/devices/me/attributes", state) &&
+        client.publish("v1/devices/me/telemetry", state)) {
+      relayCutSent = cut;
+      relay_state_sent = true;
+    }
+  }
+
+  // Counters reset at boot. A successful publish only means a local socket write.
+  static unsigned long lastReport = 0;
+  if (reportDiagnostics || millis() - lastReport >= 60000UL) {
+    lastReport = millis();
+    reportDiagnostics = false;
+    char status[192];
+    snprintf(status, sizeof(status),
+             R"({"board_uptime_s":%lu,"mqtt_sessions":%u,"relay_rpc_count":%u,"relay_reply_failures":%u,"relay_cut":%s})",
+             millis() / 1000UL, (unsigned)mqttSessions, (unsigned)relayRequests,
+             (unsigned)replyFailures, relayIsCut() ? "true" : "false");
+    if (!client.publish("v1/devices/me/attributes", status)) {
+      Serial.println("MQTT diagnostics write failed; reconnecting");
+      client.disconnect();
+    }
+  }
+}
+
+static void mqttTask(void*) {
+  for (;;) {
+    serviceMqtt();
+    vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
 
@@ -312,12 +423,26 @@ Reading readSensors() {
 }
 
 // บ่อ pre: อ่านหลายครั้งแล้วเฉลี่ยแยกแต่ละช่อง ช่องที่อ่านไม่ได้เลยจะไม่ส่ง
-Reading readSensorsAveraged(int samples, unsigned long gapMs) {
+Reading readSensorsAveraged(int samples, unsigned long gapMs, uint32_t cycle) {
   float phSum = 0, doSum = 0;
   int   phN = 0, doN = 0;
   for (int i = 0; i < samples; i++) {
-    if (i > 0) { esp_task_wdt_reset(); delay(gapMs); }
+    if (i > 0) {
+      esp_task_wdt_reset();
+      unsigned long start = millis();
+      while (millis() - start < gapMs) {
+        if (!mqttWorkerStarted) serviceMqtt();
+        if (relayIsCut()) return Reading{};
+        delay(10);
+      }
+    }
+    uint32_t activeCycle;
+    unsigned long opened;
+    if (relayIsCut() || !pumpWindow(activeCycle, opened) || activeCycle != cycle)
+      return Reading{};
     Reading one = readSensors();
+    if (relayIsCut() || !pumpWindow(activeCycle, opened) || activeCycle != cycle)
+      return Reading{};
     if (one.phOk) { phSum += one.ph;  phN++; }
     if (one.doOk) { doSum += one.dov; doN++; }
   }
@@ -537,7 +662,11 @@ void setup() {
   Serial.println(isTimeSynchronized() ? " ✅ Synchronized" : " ⚠️ Pending (will retry in background)");
 
   client.setServer(mqtt_server, 1883);
-  client.setKeepAlive(60); // การส่ง HTTPS อาจบล็อก loop ได้หลายวินาที
+  client.setKeepAlive(60);
+  if (isPreStation()) {
+    client.setSocketTimeout(5);
+    if (!client.setBufferSize(512)) Serial.println("MQTT using default buffer");
+  }
   client.setCallback(mqttCallback);
 
   // เช็ก OTA ตอนเปิดเครื่อง ยกเว้นรอบก่อนค้างคา OTA: ข้ามหนึ่งครั้งเพื่อให้ได้วัดและส่งข้อมูลก่อน
@@ -549,6 +678,10 @@ void setup() {
   // จบ setup แล้ว ลดเพดาน Watchdog เหลือค่าปกติของ loop
   setWatchdog(WDT_TIMEOUT_SECONDS);
   lastDeliveryMs = millis();
+  if (isPreStation()) {
+    mqttWorkerStarted = xTaskCreate(mqttTask, "mqtt", 8192, nullptr, 1, nullptr) == pdPASS;
+    if (!mqttWorkerStarted) Serial.println("MQTT task unavailable; polling in loop");
+  }
 }
 
 // ===== Loop =====
@@ -556,8 +689,7 @@ void loop() {
   esp_task_wdt_reset();
 
   // รันคำสั่ง OTA ที่ได้รับจาก RPC นอก mqttCallback
-  if (ota_requested) {
-    ota_requested = false;
+  if (ota_requested.exchange(false)) {
     checkAndUpdate();
   }
 
@@ -576,13 +708,8 @@ void loop() {
   static unsigned long tbOfflineStartTime = millis();
   static bool otaCheckedWhileOffline = false;
 
-  // จัดการการเชื่อมต่อ MQTT
-  if (!client.connected()) {
-    esp_task_wdt_reset(); // แต่ละงานที่บล็อกได้นับเวลาแยกกัน ไม่ให้รวมกันเกินเพดาน
-    reconnect();
-    esp_task_wdt_reset();
-  }
-  if (!client.connected()) {
+  if (!mqttWorkerStarted) serviceMqtt();
+  if (!mqttConnected()) {
     unsigned long offlineDuration = millis() - tbOfflineStartTime;
     // 🛡️ ถ้า ThingsBoard หลุดติดต่อกันเกิน 10 นาที ให้เช็กอัปเดตฉุกเฉินบน Git 1 ครั้ง
     if (!otaCheckedWhileOffline && offlineDuration > 600000) {
@@ -598,11 +725,9 @@ void loop() {
         millis() - lastSupabaseOkMs < (isPreStation() ? PRE_SUPABASE_ALIVE_MS : SUPABASE_ALIVE_MS);
     if (offlineDuration > (supabaseAlive ? TB_ONLY_RESTART_MS : OFFLINE_RESTART_MS)) {
       Serial.printf("🔄 ออฟไลน์ต่อเนื่อง %lu นาที! กำลังรีสตาร์ทบอร์ด...\n", offlineDuration / 60000UL);
-      delay(500);
-      ESP.restart();
+      restartWithMqttStopped();
     }
   } else {
-    client.loop();
     tbOfflineStartTime = millis(); // ถ้ายืนยันว่ายังเชื่อมต่ออยู่ ให้รีเซ็ตเวลาทิ้งไปเรื่อยๆ
     otaCheckedWhileOffline = false;
   }
@@ -641,7 +766,7 @@ void loop() {
             Serial.println("⏭️ ช่องนี้มีค่าแล้ว ข้ามรอบปั๊มนี้");
           } else {
             Serial.printf("🧪 รอบปั๊ม #%u: วัดค่า\n", (unsigned)seq);
-            Reading r = readSensorsAveraged(PRE_SAMPLES, PRE_SAMPLE_GAP_MS);
+            Reading r = readSensorsAveraged(PRE_SAMPLES, PRE_SAMPLE_GAP_MS, seq);
             esp_task_wdt_reset();
             if (r.any()) {
               reading = r;
@@ -654,24 +779,11 @@ void loop() {
     }
   }
 
-  // ===== สถานะ relay (pre) =====
-  // ส่งเมื่อเปลี่ยนหรือต่อใหม่ รวมถึงตอนสั่งทาง Serial: attribute = ค่าปัจจุบัน, telemetry = ประวัติ
-  static bool relayCutSent = false;
-  if (isPreStation() && client.connected() && (!relay_state_sent || relayCutSent != relayIsCut())) {
-    bool cut = relayIsCut();
-    const char* state = cut ? "{\"relay_cut\":true}" : "{\"relay_cut\":false}";
-    if (client.publish("v1/devices/me/attributes", state) &&
-        client.publish("v1/devices/me/telemetry", state)) {
-      relayCutSent = cut;
-      relay_state_sent = true;
-    }
-  }
-
   // ===== ส่ง ThingsBoard =====
   static uint32_t tbSentSeq = 0;
   static time_t lastHeartbeatSlot = 0;
   static unsigned long lastPublishTry = 0;
-  if (client.connected() && millis() - lastPublishTry >= 5000) {
+  if (mqttConnected() && millis() - lastPublishTry >= 5000) {
     time_t ts = 0;
     bool withValues = false;
     if (readingSeq != tbSentSeq) {
@@ -696,7 +808,7 @@ void loop() {
 
       char payload[384];
       serializeJson(doc, payload, sizeof(payload));
-      if (client.publish("v1/devices/me/telemetry", payload)) {
+      if (publishReading(payload)) {
         if (withValues) tbSentSeq = readingSeq;
         if (ts > lastHeartbeatSlot) lastHeartbeatSlot = ts; // ts ของค่า pre อาจเก่ากว่า heartbeat ล่าสุด
         lastDeliveryMs = millis();
@@ -719,6 +831,7 @@ void loop() {
       sbTrySeq = readingSeq;
       esp_task_wdt_reset();
       if (sendToSupabase(readingSlot)) sbSentSeq = readingSeq;
+      if (!mqttWorkerStarted) serviceMqtt();
       lastSupabaseTry = millis();
       esp_task_wdt_reset();
     }
@@ -730,6 +843,7 @@ void loop() {
   if (isPreStation() && isTimeSynchronized() && WiFi.status() == WL_CONNECTED && strlen(tb_token) >= 5 &&
       millis() - lastPumpSend >= pumpSendWait && pumpEventsCount() > 0) {
     esp_task_wdt_reset();
+    if (!mqttWorkerStarted) serviceMqtt();
     pumpSendWait = sendPumpEvents();
     lastPumpSend = millis();
     esp_task_wdt_reset();
@@ -738,9 +852,7 @@ void loop() {
   // ไม่มีข้อมูลออกเลยแม้การเชื่อมต่อจะดูปกติ ให้รีสตาร์ทกู้คืน
   if (millis() - lastDeliveryMs > NO_DELIVERY_RESTART_MS) {
     Serial.println("🔄 ไม่มีข้อมูลส่งสำเร็จเกิน 2 ชม.! กำลังรีสตาร์ทบอร์ด...");
-    client.disconnect();
-    delay(500);
-    ESP.restart();
+    restartWithMqttStopped();
   }
 
   // เช็ก OTA ปกติทุก 24 ชม. (ทำงานอิสระ ไม่สนว่า ThingsBoard จะหลุดหรือไม่)
@@ -761,9 +873,7 @@ void loop() {
     Serial.printf("🧹 %s restart (uptime=%lu s, maxAlloc=%u)\n",
                   lowHeapDue ? "Low-heap" : "Scheduled",
                   millis() / 1000UL, (unsigned)ESP.getMaxAllocHeap());
-    client.disconnect();
-    delay(500);
-    ESP.restart();
+    restartWithMqttStopped();
   }
 
   delay(10);
