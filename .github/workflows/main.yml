@@ -3,7 +3,7 @@ name: Auto Build and Release ESP32
 on:
   push:
     tags:
-      - 'v*' 
+      - 'v*'
   workflow_dispatch: # เพิ่มตัวนี้เพื่อกดรันเองได้
 
 jobs:
@@ -21,19 +21,19 @@ jobs:
       - name: Install PlatformIO
         run: pip install -U platformio
 
-      - name: Run PlatformIO Build
-        run: pio run
+      - name: Build Pre and Post Firmware
+        run: |
+          pio run -e pre
+          pio run -e post
 
-      # 🛠️ [เพิ่มสเต็ปนี้] ให้หุ่นยนต์ก๊อปปี้ไฟล์แยกเป็น 2 ชื่อ
       - name: Prepare Pre and Post Firmware Files
         run: |
-          cp .pio/build/*/firmware.bin pre_firmware.bin
-          cp .pio/build/*/firmware.bin post_firmware.bin
+          cp .pio/build/pre/firmware.bin pre_firmware.bin
+          cp .pio/build/post/firmware.bin post_firmware.bin
 
       - name: Create Release and Upload Asset
         uses: softprops/action-gh-release@v1
         with:
-          # 🛠️ [แก้ไขตรงนี้] สั่งให้อัปโหลดไฟล์ที่เปลี่ยนชื่อแล้วขึ้นไปแทน
           files: |
             pre_firmware.bin
             post_firmware.bin
